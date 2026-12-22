@@ -6,8 +6,10 @@
 //! TranslatorAgent / QuestionAgent を移植したもの。memory は持ち込まない。
 
 use serde::{Deserialize, Serialize};
+use std::io::Read;
 
 use crate::config::TranslateModel;
+use crate::integrations::grok_stream::{SseBuffer, StreamAssembler};
 
 const XAI_CHAT_URL: &str = "https://api.x.ai/v1/chat/completions";
 /// 質問モード用。サーバーサイド検索 (web_search/x_search) は
@@ -192,6 +194,7 @@ struct ResponsesRequest<'a> {
     input: Vec<ChatMessage<'a>>,
     tools: Vec<BuiltinTool<'a>>,
     text: TextFormat<'a>,
+    stream: bool,
 }
 
 /// 写真質問の Responses API リクエスト。user.content が画像付きの配列になる
@@ -202,6 +205,7 @@ struct PhotoResponsesRequest {
     input: Vec<PhotoInputItem>,
     tools: Vec<BuiltinToolOwned>,
     text: TextFormatOwned,
+    stream: bool,
 }
 
 #[derive(Serialize)]
@@ -285,7 +289,17 @@ impl GrokClient {
     /// 質問: Responses API のサーバーサイドツール (web_search / x_search /
     /// code_execution) を使って答える。eliza-agent-server の QuestionAgent と
     /// 同じく、現在日時 (JST) を system メッセージで添える
+    #[allow(dead_code)]
     pub fn question(&self, text: &str) -> Result<String, String> {
+        self.question_with_progress(text, |_| {})
+    }
+
+    /// 質問。SSE の進捗を `on_progress` に渡す
+    pub fn question_with_progress(
+        &self,
+        text: &str,
+        on_progress: impl FnMut(&str),
+    ) -> Result<String, String> {
         let now =
             chrono::Utc::now().with_timezone(&chrono::FixedOffset::east_opt(9 * 3600).unwrap());
         let now_message = format!("現在の日時（JST）: {}", now.format("%Y-%m-%d %H:%M:%S"));
@@ -327,44 +341,102 @@ impl GrokClient {
                     schema: question_schema(),
                 },
             },
+            stream: true,
         };
 
-        self.post_responses(&request)
+        self.post_responses_stream(&request, on_progress)
     }
 
     /// 質問に最近のスクショの data URL と、あればローカル QR 解読結果を付けて
     /// Responses API に聞く。モデル・エンドポイントは質問モードと同じ
+    #[allow(dead_code)]
     pub fn ask_with_photo(
         &self,
         question: &str,
         data_url: &str,
         qr_codes: &[String],
     ) -> Result<String, String> {
+        self.ask_with_photo_with_progress(question, data_url, qr_codes, |_| {})
+    }
+
+    /// 写真付き質問。SSE の進捗を `on_progress` に渡す
+    pub fn ask_with_photo_with_progress(
+        &self,
+        question: &str,
+        data_url: &str,
+        qr_codes: &[String],
+        on_progress: impl FnMut(&str),
+    ) -> Result<String, String> {
         let now =
             chrono::Utc::now().with_timezone(&chrono::FixedOffset::east_opt(9 * 3600).unwrap());
         let now_message = format!("現在の日時（JST）: {}", now.format("%Y-%m-%d %H:%M:%S"));
         let request = photo_question_request(question, data_url, qr_codes, &now_message);
-        self.post_responses(&request)
+        self.post_responses_stream(&request, on_progress)
             .map_err(|e| format!("写真質問に失敗: {}", e))
     }
 
-    fn post_responses<T: Serialize>(&self, request: &T) -> Result<String, String> {
+    fn post_responses_stream<T: Serialize>(
+        &self,
+        request: &T,
+        mut on_progress: impl FnMut(&str),
+    ) -> Result<String, String> {
+        on_progress("考えています...");
+
         // 検索が走ると時間がかかるので長めに待つ
         let client = reqwest::blocking::Client::builder()
             .timeout(std::time::Duration::from_secs(180))
             .build()
             .unwrap_or_default();
 
-        let raw = client
+        let mut response = client
             .post(XAI_RESPONSES_URL)
             .bearer_auth(&self.api_key)
             .json(request)
             .send()
-            .map_err(|e| format!("Failed to send to xAI: {}", e))?
-            .text()
-            .map_err(|e| format!("Failed to read xAI response: {}", e))?;
+            .map_err(|e| format!("Failed to send to xAI: {}", e))?;
 
-        parse_responses_answer(&raw)
+        let status = response.status();
+        if !status.is_success() {
+            let raw = response.text().unwrap_or_else(|_| String::new());
+            return Err(format!("xAI HTTP {}: {}", status, raw));
+        }
+
+        let mut first = [0u8; 4096];
+        let n = response
+            .read(&mut first)
+            .map_err(|e| format!("Failed to read xAI response: {}", e))?;
+        let first = &first[..n];
+
+        // stream が無視されて JSON が返った場合
+        if looks_like_json_body(first) {
+            let mut raw = first.to_vec();
+            response
+                .read_to_end(&mut raw)
+                .map_err(|e| format!("Failed to read xAI response: {}", e))?;
+            let raw = String::from_utf8_lossy(&raw);
+            return parse_responses_answer(&raw);
+        }
+
+        let mut sse = SseBuffer::new();
+        let mut assembler = StreamAssembler::new();
+        consume_sse_chunk(&mut sse, &mut assembler, first, &mut on_progress)?;
+
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = response
+                .read(&mut buf)
+                .map_err(|e| format!("Failed to read xAI response: {}", e))?;
+            if n == 0 {
+                break;
+            }
+            consume_sse_chunk(&mut sse, &mut assembler, &buf[..n], &mut on_progress)?;
+        }
+        for data in sse.finish() {
+            if let Some(progress) = assembler.push_data(&data)? {
+                on_progress(&progress);
+            }
+        }
+        assembler.finish()
     }
 
     fn chat(&self, request: ChatRequest<'_>) -> Result<String, String> {
@@ -502,8 +574,27 @@ pub fn photo_question_request(
         ],
         tools: question_tools_owned(),
         text: question_text_format_owned(),
+        stream: true,
     };
     serde_json::to_value(&request).expect("photo question request")
+}
+
+fn looks_like_json_body(bytes: &[u8]) -> bool {
+    bytes.iter().copied().find(|b| !b.is_ascii_whitespace()) == Some(b'{')
+}
+
+fn consume_sse_chunk(
+    sse: &mut SseBuffer,
+    assembler: &mut StreamAssembler,
+    chunk: &[u8],
+    on_progress: &mut impl FnMut(&str),
+) -> Result<(), String> {
+    for data in sse.push(chunk) {
+        if let Some(progress) = assembler.push_data(&data)? {
+            on_progress(&progress);
+        }
+    }
+    Ok(())
 }
 
 /// 構造化出力の JSON から `answer` だけ取り出す。
@@ -576,7 +667,7 @@ fn answer_from_json_prefix(text: &str) -> Option<String> {
     answer_from_value(&v)
 }
 
-fn parse_responses_answer(raw: &str) -> Result<String, String> {
+pub(crate) fn parse_responses_answer(raw: &str) -> Result<String, String> {
     let body: serde_json::Value = serde_json::from_str(raw)
         .map_err(|e| format!("Failed to parse xAI response: {}. Body was: {}", e, raw))?;
 
@@ -747,11 +838,13 @@ mod tests {
                     schema: question_schema(),
                 },
             },
+            stream: true,
         };
         let json = serde_json::to_string(&request).unwrap();
         assert!(json.contains("\"reasoning\":{\"effort\":\"low\"}"));
         assert!(json.contains("\"type\":\"web_search\""));
         assert!(json.contains("\"type\":\"x_search\""));
+        assert!(json.contains("\"stream\":true"));
         assert!(!json.contains("search_parameters"));
         // 構造化出力: answer を最後に持つスキーマを送る
         assert!(json.contains("\"type\":\"json_schema\""));
@@ -919,5 +1012,6 @@ mod tests {
         assert_eq!(parts[1]["image_url"], "data:image/jpeg;base64,abc");
         assert_eq!(parts[1]["detail"], "high");
         assert_eq!(json["text"]["format"]["name"], "question_answer");
+        assert_eq!(json["stream"], true);
     }
 }

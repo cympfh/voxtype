@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- 質問モード(テキストのみ / 最近の写真添付)で、Grok の Responses API をストリーミングし、推論サマリ・検索・ページ確認・回答作成の進捗をデスクトップ、SteamVR オーバーレイ、VRChat チャットボックスに出す。チャットボックスへの進捗は通知音なし、2 秒間隔、同一文は再送しない
+
 ### Changed
 
 - 「写真質問」モードをやめ、質問モードに統合した。質問したとき、`vrchat_photo_dir` の最新写真が `vrchat_photo_recent_secs` 秒以内(既定 20、0 で無効)なら自動で添付する。古い設定の `"mode": "photo"` は質問として読む。最近の写真があるときだけ「写真添付あり (時刻)」を出す。確認用の `voxtype --photo-question` は秒数制限なしで最新写真を使う

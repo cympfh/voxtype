@@ -1,6 +1,12 @@
 use rosc::encoder;
 use rosc::{OscMessage, OscPacket, OscType};
 use std::net::UdpSocket;
+use std::time::{Duration, Instant};
+
+/// VRChat チャットボックスの文字数上限
+pub const CHATBOX_MAX_CHARS: usize = 144;
+/// 進捗表示の OSC 送信間隔
+pub const PROGRESS_MIN_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]
 pub enum VRChatError {
@@ -32,7 +38,12 @@ impl VRChatClient {
 
     /// Send a message to VRChat via OSC (/chatbox/input)
     pub fn send_message(&self, message: &str) -> Result<(), VRChatError> {
-        self.send(&build_chatbox_packet(message))
+        self.send(&build_chatbox_packet(message, true))
+    }
+
+    /// 進捗表示。通知音は鳴らさない
+    pub fn send_progress(&self, message: &str) -> Result<(), VRChatError> {
+        self.send(&build_chatbox_packet(message, false))
     }
 
     /// アバターパラメーターを送る(`addr` は `/avatar/parameters/<名前>`)
@@ -61,15 +72,54 @@ impl Default for VRChatClient {
     }
 }
 
-fn build_chatbox_packet(text: &str) -> OscPacket {
+fn build_chatbox_packet(text: &str, notify: bool) -> OscPacket {
     OscPacket::Message(OscMessage {
         addr: "/chatbox/input".to_string(),
         args: vec![
             OscType::String(text.to_string()),
-            OscType::Bool(true), // immediate
-            OscType::Bool(true), // notify sound
+            OscType::Bool(true),   // immediate
+            OscType::Bool(notify), // notify sound
         ],
     })
+}
+
+/// UTF-8 の文字境界を守り、144 文字を超えたら末尾を `…` にする
+pub fn truncate_chatbox_text(text: &str) -> String {
+    let count = text.chars().count();
+    if count <= CHATBOX_MAX_CHARS {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(CHATBOX_MAX_CHARS - 1).collect();
+    out.push('…');
+    out
+}
+
+/// 進捗の OSC 送信を 2 秒間隔かつ同一文の再送なしに抑える
+#[derive(Debug, Default)]
+pub struct ChatboxProgressGate {
+    last_sent_at: Option<Instant>,
+    last_text: String,
+}
+
+impl ChatboxProgressGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 送ってよければ true。送ると決めた文と時刻を記録する
+    pub fn allow(&mut self, text: &str, now: Instant) -> bool {
+        if text.is_empty() || text == self.last_text {
+            return false;
+        }
+        if let Some(last) = self.last_sent_at
+            && now.saturating_duration_since(last) < PROGRESS_MIN_INTERVAL
+        {
+            return false;
+        }
+        self.last_sent_at = Some(now);
+        self.last_text = text.to_string();
+        true
+    }
 }
 
 fn build_parameter_packet(addr: &str, value: OscType) -> OscPacket {
@@ -86,7 +136,7 @@ mod tests {
 
     #[test]
     fn test_build_chatbox_packet_roundtrip() {
-        let packet = build_chatbox_packet("こんにちは");
+        let packet = build_chatbox_packet("こんにちは", true);
         let encoded = encoder::encode(&packet).unwrap();
         let (_, decoded) = decoder::decode_udp(&encoded).unwrap();
 
@@ -99,6 +149,56 @@ mod tests {
             }
             _ => panic!("expected OscPacket::Message"),
         }
+    }
+
+    #[test]
+    fn test_progress_packet_has_notify_false() {
+        let packet = build_chatbox_packet("考えています...", false);
+        match packet {
+            OscPacket::Message(msg) => {
+                assert_eq!(msg.args[2], OscType::Bool(false));
+            }
+            _ => panic!("expected OscPacket::Message"),
+        }
+    }
+
+    #[test]
+    fn test_truncate_chatbox_text_respects_utf8_chars() {
+        assert_eq!(truncate_chatbox_text("短い"), "短い");
+        let ascii = "a".repeat(144);
+        assert_eq!(truncate_chatbox_text(&ascii), ascii);
+        let long_ascii = "a".repeat(145);
+        let truncated = truncate_chatbox_text(&long_ascii);
+        assert_eq!(truncated.chars().count(), 144);
+        assert!(truncated.ends_with('…'));
+        assert_eq!(truncated.chars().filter(|c| *c == 'a').count(), 143);
+
+        let jp = "あ".repeat(150);
+        let truncated_jp = truncate_chatbox_text(&jp);
+        assert_eq!(truncated_jp.chars().count(), 144);
+        assert!(truncated_jp.ends_with('…'));
+        assert!(truncated_jp.is_char_boundary(truncated_jp.len()));
+
+        // 絵文字も 1 文字として数える
+        let emoji = "😀".repeat(145);
+        let truncated_emoji = truncate_chatbox_text(&emoji);
+        assert_eq!(truncated_emoji.chars().count(), 144);
+        assert!(truncated_emoji.ends_with('…'));
+    }
+
+    #[test]
+    fn test_progress_gate_throttles_and_dedups() {
+        let mut gate = ChatboxProgressGate::new();
+        let t0 = Instant::now();
+        assert!(gate.allow("考えています...", t0));
+        // 同じ文は送らない
+        assert!(!gate.allow("考えています...", t0 + Duration::from_secs(3)));
+        // 2 秒未満は送らない
+        assert!(!gate.allow("🔍 Web検索中...", t0 + Duration::from_millis(1999)));
+        // 2 秒経てば新しい文を送る
+        assert!(gate.allow("🔍 Web検索中...", t0 + Duration::from_secs(2)));
+        assert!(!gate.allow("🔍 Web検索中...", t0 + Duration::from_secs(5)));
+        assert!(gate.allow("✍️ 回答を作成中...", t0 + Duration::from_secs(4)));
     }
 
     /// バイト列を直接確かめる: アドレスと型タグは 4 バイト境界まで 0 で埋め、値はビッグエンディアン
