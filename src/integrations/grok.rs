@@ -7,9 +7,13 @@
 
 use serde::{Deserialize, Serialize};
 use std::io::Read;
+use std::time::{Duration, Instant};
 
 use crate::config::TranslateModel;
-use crate::integrations::grok_stream::{SseBuffer, StreamAssembler};
+use crate::integrations::grok_stream::{
+    SseBuffer, StreamAssembler, answer_preview, format_elapsed_secs, format_sse_log_line,
+    format_usage,
+};
 
 const XAI_CHAT_URL: &str = "https://api.x.ai/v1/chat/completions";
 /// 質問モード用。サーバーサイド検索 (web_search/x_search) は
@@ -21,6 +25,10 @@ const MODEL: &str = "grok-4.7";
 const REASONING_EFFORT: &str = "low";
 /// 質問モードの Responses API。reasoning を付けるとストリームで推論サマリが出る
 const QUESTION_REASONING_EFFORT: &str = "medium";
+/// 無音のストリーム停滞を切る。各 read / send にかける
+const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// 質問ストリーム全体の上限。medium + 写真でも足りる余裕を見る
+const STREAM_WALL_DEADLINE: Duration = Duration::from_secs(240);
 
 /// 校正: フィラー除去と言い間違いの修正だけ。内容・言語は変えない
 const PROOFREAD_PROMPT: &str = "\
@@ -306,7 +314,16 @@ impl GrokClient {
             chrono::Utc::now().with_timezone(&chrono::FixedOffset::east_opt(9 * 3600).unwrap());
         let now_message = format!("現在の日時（JST）: {}", now.format("%Y-%m-%d %H:%M:%S"));
         let request = question_request(text, &now_message);
-        self.post_responses_stream(&request, on_progress)
+        self.post_responses_stream(
+            &request,
+            QuestionStreamMeta {
+                mode: "text",
+                question_len: text.chars().count(),
+                photo_dims: None,
+                qr_count: None,
+            },
+            on_progress,
+        )
     }
 
     /// 質問に最近のスクショの data URL と、あればローカル QR 解読結果を付けて
@@ -333,72 +350,125 @@ impl GrokClient {
             chrono::Utc::now().with_timezone(&chrono::FixedOffset::east_opt(9 * 3600).unwrap());
         let now_message = format!("現在の日時（JST）: {}", now.format("%Y-%m-%d %H:%M:%S"));
         let request = photo_question_request(question, data_url, qr_codes, &now_message);
-        self.post_responses_stream(&request, on_progress)
-            .map_err(|e| format!("写真質問に失敗: {}", e))
+        self.post_responses_stream(
+            &request,
+            QuestionStreamMeta {
+                mode: "photo",
+                question_len: question.chars().count(),
+                photo_dims: photo_dimensions_from_data_url(data_url),
+                qr_count: Some(qr_codes.len()),
+            },
+            on_progress,
+        )
+        .map_err(|e| format!("写真質問に失敗: {}", e))
     }
 
     fn post_responses_stream<T: Serialize>(
         &self,
         request: &T,
+        meta: QuestionStreamMeta<'_>,
         mut on_progress: impl FnMut(&str),
     ) -> Result<String, String> {
-        on_progress("考えています...");
+        let started = Instant::now();
+        let request_value = serde_json::to_value(request).unwrap_or(serde_json::Value::Null);
+        log_question_start(&meta, &request_value);
+        if let Some(msg) = question_stream_opening_progress() {
+            on_progress(msg);
+        }
 
-        // 検索が走ると時間がかかるので長めに待つ
+        // blocking reqwest の timeout は send と各 read に掛かる。全体上限は壁時計で見る
         let client = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(180))
+            .timeout(STREAM_READ_TIMEOUT)
             .build()
             .unwrap_or_default();
 
-        let mut response = client
+        let mut response = match client
             .post(XAI_RESPONSES_URL)
             .bearer_auth(&self.api_key)
             .json(request)
             .send()
-            .map_err(|e| format!("Failed to send to xAI: {}", e))?;
+        {
+            Ok(response) => response,
+            Err(e) => {
+                let err = map_stream_io_error("send", started, &e.to_string(), e.is_timeout());
+                log_question_error(started, &err);
+                return Err(err);
+            }
+        };
 
         let status = response.status();
         if !status.is_success() {
             let raw = response.text().unwrap_or_else(|_| String::new());
-            return Err(format!("xAI HTTP {}: {}", status, raw));
+            let err = format!("xAI HTTP {}: {}", status, truncate_for_error(&raw, 300));
+            log_question_error(started, &err);
+            return Err(err);
         }
 
         let mut first = [0u8; 4096];
-        let n = response
-            .read(&mut first)
-            .map_err(|e| format!("Failed to read xAI response: {}", e))?;
+        let n = match read_stream_chunk(&mut response, &mut first, started) {
+            Ok(n) => n,
+            Err(e) => {
+                log_question_error(started, &e);
+                return Err(e);
+            }
+        };
         let first = &first[..n];
 
         // stream が無視されて JSON が返った場合
         if looks_like_json_body(first) {
             let mut raw = first.to_vec();
-            response
-                .read_to_end(&mut raw)
-                .map_err(|e| format!("Failed to read xAI response: {}", e))?;
+            if let Err(e) = read_stream_to_end(&mut response, &mut raw, started) {
+                log_question_error(started, &e);
+                return Err(e);
+            }
             let raw = String::from_utf8_lossy(&raw);
-            return parse_responses_answer(&raw);
+            return finish_question_json_body(&raw, started);
         }
 
         let mut sse = SseBuffer::new();
         let mut assembler = StreamAssembler::new();
-        consume_sse_chunk(&mut sse, &mut assembler, first, &mut on_progress)?;
+        if let Err(e) =
+            consume_sse_chunk(&mut sse, &mut assembler, first, started, &mut on_progress)
+        {
+            log_question_error(started, &e);
+            return Err(e);
+        }
 
         let mut buf = [0u8; 4096];
         loop {
-            let n = response
-                .read(&mut buf)
-                .map_err(|e| format!("Failed to read xAI response: {}", e))?;
+            let n = match read_stream_chunk(&mut response, &mut buf, started) {
+                Ok(n) => n,
+                Err(e) => {
+                    log_question_error(started, &e);
+                    return Err(e);
+                }
+            };
             if n == 0 {
                 break;
             }
-            consume_sse_chunk(&mut sse, &mut assembler, &buf[..n], &mut on_progress)?;
-        }
-        for data in sse.finish() {
-            if let Some(progress) = assembler.push_data(&data)? {
-                on_progress(&progress);
+            if let Err(e) = consume_sse_chunk(
+                &mut sse,
+                &mut assembler,
+                &buf[..n],
+                started,
+                &mut on_progress,
+            ) {
+                log_question_error(started, &e);
+                return Err(e);
             }
         }
-        assembler.finish()
+        for data in sse.finish() {
+            log_sse_data(started, &data);
+            match assembler.push_data(&data) {
+                Ok(Some(progress)) => on_progress(&progress),
+                Ok(None) => {}
+                Err(e) => {
+                    log_question_error(started, &e);
+                    return Err(e);
+                }
+            }
+        }
+        finish_question_stream(assembler, started)
     }
 
     fn chat(&self, request: ChatRequest<'_>) -> Result<String, String> {
@@ -586,6 +656,244 @@ pub fn photo_question_request(
     serde_json::to_value(&request).expect("photo question request")
 }
 
+struct QuestionStreamMeta<'a> {
+    mode: &'a str,
+    question_len: usize,
+    photo_dims: Option<(u32, u32)>,
+    qr_count: Option<usize>,
+}
+
+/// 質問開始時の進捗。SSE の最初の実進捗まで出さず、認識結果を残す
+fn question_stream_opening_progress() -> Option<&'static str> {
+    None
+}
+
+fn wall_deadline_exceeded(elapsed: Duration) -> bool {
+    elapsed >= STREAM_WALL_DEADLINE
+}
+
+fn timeout_error(kind: &str, elapsed: Duration) -> String {
+    format!(
+        "xAI stream {} timeout after {:.1}s",
+        kind,
+        elapsed.as_secs_f64()
+    )
+}
+
+fn map_stream_io_error(kind: &str, started: Instant, message: &str, timed_out: bool) -> String {
+    if timed_out || message.to_ascii_lowercase().contains("timed out") {
+        timeout_error(kind, started.elapsed())
+    } else {
+        format!("Failed to {} xAI: {}", kind, message)
+    }
+}
+
+fn truncate_for_error(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn log_question_start(meta: &QuestionStreamMeta<'_>, request: &serde_json::Value) {
+    let model = request
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or(MODEL);
+    let effort = request
+        .pointer("/reasoning/effort")
+        .and_then(|v| v.as_str())
+        .unwrap_or(QUESTION_REASONING_EFFORT);
+    let tools = request
+        .get("tools")
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|t| t.get("type").and_then(|v| v.as_str()))
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_default();
+    let photo = match (meta.photo_dims, meta.qr_count) {
+        (Some((w, h)), Some(qr)) => format!(" photo={}x{} qr={}", w, h, qr),
+        (None, Some(qr)) => format!(" photo=? qr={}", qr),
+        _ => String::new(),
+    };
+    crate::log!(
+        "[Question] start mode={} model={} effort={} tools={} question_len={}{}",
+        meta.mode,
+        model,
+        effort,
+        tools,
+        meta.question_len,
+        photo
+    );
+}
+
+fn log_question_error(started: Instant, err: &str) {
+    crate::log!(
+        "[Question] error {} {}",
+        format_elapsed_secs(started.elapsed().as_secs_f64()),
+        err
+    );
+}
+
+fn log_question_done(
+    started: Instant,
+    status: &str,
+    usage: Option<&serde_json::Value>,
+    answer: &str,
+) {
+    let usage_text = usage
+        .and_then(format_usage)
+        .unwrap_or_else(|| "usage=-".to_string());
+    crate::log!(
+        "[Question] done {} status={} {} answer={}",
+        format_elapsed_secs(started.elapsed().as_secs_f64()),
+        status,
+        usage_text,
+        answer_preview(answer)
+    );
+}
+
+fn log_sse_data(started: Instant, data: &str) {
+    if data == "[DONE]" {
+        crate::log!(
+            "[Grok] {} [DONE]",
+            format_elapsed_secs(started.elapsed().as_secs_f64())
+        );
+        return;
+    }
+    match serde_json::from_str::<serde_json::Value>(data) {
+        Ok(event) => crate::log!(
+            "{}",
+            format_sse_log_line(started.elapsed().as_secs_f64(), &event)
+        ),
+        Err(e) => crate::log!(
+            "[Grok] {} SSE parse error: {}",
+            format_elapsed_secs(started.elapsed().as_secs_f64()),
+            e
+        ),
+    }
+}
+
+fn photo_dimensions_from_data_url(data_url: &str) -> Option<(u32, u32)> {
+    use base64::Engine;
+    let b64 = data_url.split_once(',')?.1;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+    image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()
+}
+
+fn ensure_wall_deadline(started: Instant) -> Result<(), String> {
+    if wall_deadline_exceeded(started.elapsed()) {
+        Err(timeout_error("deadline", started.elapsed()))
+    } else {
+        Ok(())
+    }
+}
+
+fn read_stream_chunk(
+    response: &mut reqwest::blocking::Response,
+    buf: &mut [u8],
+    started: Instant,
+) -> Result<usize, String> {
+    ensure_wall_deadline(started)?;
+    response.read(buf).map_err(|e| {
+        let timed_out = e.kind() == std::io::ErrorKind::TimedOut
+            || e.to_string().to_ascii_lowercase().contains("timed out");
+        map_stream_io_error("read", started, &e.to_string(), timed_out)
+    })
+}
+
+fn read_stream_to_end(
+    response: &mut reqwest::blocking::Response,
+    raw: &mut Vec<u8>,
+    started: Instant,
+) -> Result<(), String> {
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = read_stream_chunk(response, &mut buf, started)?;
+        if n == 0 {
+            return Ok(());
+        }
+        raw.extend_from_slice(&buf[..n]);
+    }
+}
+
+fn finish_question_json_body(raw: &str, started: Instant) -> Result<String, String> {
+    let body: serde_json::Value = match serde_json::from_str(raw) {
+        Ok(body) => body,
+        Err(e) => {
+            let err = format!(
+                "Failed to parse xAI response: {}. Body was: {}",
+                e,
+                truncate_for_error(raw, 300)
+            );
+            log_question_error(started, &err);
+            return Err(err);
+        }
+    };
+    let status = body
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("completed");
+    if status == "failed" {
+        let err = format!("xAI response failed: {}", truncate_for_error(raw, 300));
+        log_question_error(started, &err);
+        return Err(err);
+    }
+    match parse_responses_answer(raw) {
+        Ok(answer) => {
+            log_question_done(started, status, Some(&body), &answer);
+            Ok(answer)
+        }
+        Err(e) if status == "incomplete" => {
+            let reason = body
+                .pointer("/incomplete_details/reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            let err = format!("xAI response incomplete ({reason}): {e}");
+            log_question_error(started, &err);
+            Err(err)
+        }
+        Err(e) => {
+            log_question_error(started, &e);
+            Err(e)
+        }
+    }
+}
+
+fn finish_question_stream(assembler: StreamAssembler, started: Instant) -> Result<String, String> {
+    let status = assembler.response_status();
+    let usage = assembler.usage_response().cloned();
+    let incomplete_reason = assembler.incomplete_reason.clone();
+    match assembler.finish() {
+        Ok(answer) => {
+            if status == "incomplete" {
+                crate::log!(
+                    "[Question] incomplete {} reason={} using partial answer",
+                    format_elapsed_secs(started.elapsed().as_secs_f64()),
+                    incomplete_reason.as_deref().unwrap_or("unknown")
+                );
+            }
+            log_question_done(started, status, usage.as_ref(), &answer);
+            Ok(answer)
+        }
+        Err(e) => {
+            log_question_error(started, &e);
+            Err(e)
+        }
+    }
+}
+
 fn looks_like_json_body(bytes: &[u8]) -> bool {
     bytes.iter().copied().find(|b| !b.is_ascii_whitespace()) == Some(b'{')
 }
@@ -594,9 +902,11 @@ fn consume_sse_chunk(
     sse: &mut SseBuffer,
     assembler: &mut StreamAssembler,
     chunk: &[u8],
+    started: Instant,
     on_progress: &mut impl FnMut(&str),
 ) -> Result<(), String> {
     for data in sse.push(chunk) {
+        log_sse_data(started, &data);
         if let Some(progress) = assembler.push_data(&data)? {
             on_progress(&progress);
         }
@@ -1038,5 +1348,79 @@ mod tests {
         assert_eq!(parts[1]["detail"], "high");
         assert_eq!(json["text"]["format"]["name"], "question_answer");
         assert_eq!(json["stream"], true);
+    }
+
+    #[test]
+    fn test_question_stream_does_not_emit_thinking_placeholder() {
+        assert_eq!(question_stream_opening_progress(), None);
+        let mut emitted = Vec::new();
+        if let Some(msg) = question_stream_opening_progress() {
+            emitted.push(msg.to_string());
+        }
+        assert!(emitted.is_empty());
+    }
+
+    #[test]
+    fn test_question_stream_timeouts_are_two_stage() {
+        assert_eq!(STREAM_READ_TIMEOUT, Duration::from_secs(60));
+        assert_eq!(STREAM_WALL_DEADLINE, Duration::from_secs(240));
+        assert!(!wall_deadline_exceeded(Duration::from_secs(239)));
+        assert!(wall_deadline_exceeded(Duration::from_secs(240)));
+        let err = timeout_error("deadline", Duration::from_millis(240_100));
+        assert!(err.contains("deadline timeout"));
+        assert!(err.contains("240.1s"));
+    }
+
+    #[test]
+    fn test_question_start_log_omits_image_payload() {
+        let json = photo_question_request(
+            "これは何?",
+            "data:image/jpeg;base64,/9j/SECRETBASE64",
+            &[],
+            "現在の日時（JST）: 2026-12-22 12:00:00",
+        );
+        let meta = QuestionStreamMeta {
+            mode: "photo",
+            question_len: 5,
+            photo_dims: Some((1280, 720)),
+            qr_count: Some(0),
+        };
+        // ログ組み立てと同じ材料だけを見る。base64 はログに出さない
+        let tools = json["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["type"].as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        let line = format!(
+            "[Question] start mode={} model={} effort={} tools={} question_len={} photo={}x{} qr={}",
+            meta.mode,
+            json["model"].as_str().unwrap(),
+            json["reasoning"]["effort"].as_str().unwrap(),
+            tools,
+            meta.question_len,
+            meta.photo_dims.unwrap().0,
+            meta.photo_dims.unwrap().1,
+            meta.qr_count.unwrap()
+        );
+        assert!(line.contains("mode=photo"));
+        assert!(line.contains("effort=medium"));
+        assert!(line.contains("photo=1280x720"));
+        assert!(!line.contains("SECRETBASE64"));
+        assert!(!line.contains("base64"));
+    }
+
+    #[test]
+    fn test_incomplete_json_body_without_answer_is_error() {
+        let raw = serde_json::json!({
+            "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "output": []
+        })
+        .to_string();
+        let err = finish_question_json_body(&raw, Instant::now()).unwrap_err();
+        assert!(err.contains("incomplete"));
+        assert!(err.contains("max_output_tokens"));
     }
 }

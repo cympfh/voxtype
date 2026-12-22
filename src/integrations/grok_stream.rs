@@ -130,15 +130,16 @@ pub fn host_from_url(url: &str) -> Option<String> {
     }
 }
 
-/// 推論サマリを 1 行の進捗文にする
+/// 推論サマリを 1 行の進捗文にする。長いときは先頭ではなく最新の文・末尾を出す
 pub fn format_reasoning_progress(summary: &str) -> Option<String> {
     let collapsed = collapse_ws(summary);
     if collapsed.is_empty() {
         return None;
     }
+    let latest = latest_summary_segment(&collapsed);
     Some(format!(
         "💭 {}",
-        truncate_chars(&collapsed, SUMMARY_MAX_CHARS)
+        truncate_latest_chars(&latest, SUMMARY_MAX_CHARS)
     ))
 }
 
@@ -146,15 +147,168 @@ fn collapse_ws(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn truncate_chars(text: &str, max_chars: usize) -> String {
+/// 句点などで区切った最後の文。区切りが無ければ全体
+fn latest_summary_segment(text: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    let mut start = 0;
+    for (i, c) in text.char_indices() {
+        if matches!(c, '。' | '．' | '.' | '!' | '?' | '！' | '？') {
+            let end = i + c.len_utf8();
+            let piece = text[start..end].trim();
+            if !piece.is_empty() {
+                parts.push(piece);
+            }
+            start = end;
+        }
+    }
+    let tail = text[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts.last().copied().unwrap_or(text).trim().to_string()
+}
+
+/// 長い文は先頭を捨て、最新側を残す
+fn truncate_latest_chars(text: &str, max_chars: usize) -> String {
     let count = text.chars().count();
     if count <= max_chars {
         return text.to_string();
     }
     let keep = max_chars.saturating_sub(1);
-    let mut out: String = text.chars().take(keep).collect();
+    let skip = count - keep;
+    let mut out = String::from("…");
+    out.extend(text.chars().skip(skip));
+    out
+}
+
+fn truncate_log_chars(text: &str, max_chars: usize) -> String {
+    let collapsed = collapse_ws(text);
+    let count = collapsed.chars().count();
+    if count <= max_chars {
+        return collapsed;
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = collapsed.chars().take(keep).collect();
     out.push('…');
     out
+}
+
+/// 経過秒を `+12.3s` 形式にする
+pub fn format_elapsed_secs(elapsed_secs: f64) -> String {
+    format!("+{:.1}s", elapsed_secs.max(0.0))
+}
+
+/// SSE 1 件を voxtype.log 向けの短い 1 行にする。巨大 JSON や画像は載せない
+pub fn format_sse_log_line(elapsed_secs: f64, event: &Value) -> String {
+    let typ = event
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    let item = event.get("item").unwrap_or(&Value::Null);
+    let item_typ = item_type(item);
+    let mut parts = vec![
+        format!("[Grok] {}", format_elapsed_secs(elapsed_secs)),
+        typ.to_string(),
+    ];
+    if !item_typ.is_empty() {
+        parts.push(item_typ.to_string());
+    } else if typ.contains("reasoning") {
+        parts.push("reasoning".to_string());
+    } else if typ.contains("web_search") {
+        parts.push("web_search_call".to_string());
+    } else if typ.contains("x_search") {
+        parts.push("x_search_call".to_string());
+    } else if typ.contains("code_interpreter") || typ.contains("code_execution") {
+        parts.push("code_interpreter_call".to_string());
+    } else if typ.contains("output_text") || typ.contains("content_part") {
+        parts.push("message".to_string());
+    }
+
+    if let Some(query) = action_query(item).or_else(|| {
+        event
+            .get("query")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }) {
+        parts.push(format!("query={}", truncate_log_chars(query, 80)));
+    }
+    if let Some(url) = action_url(item)
+        && let Some(host) = host_from_url(url)
+    {
+        parts.push(format!("host={}", host));
+    }
+    if let Some(delta) = event.get("delta").and_then(|v| v.as_str())
+        && typ.contains("reasoning_summary")
+    {
+        parts.push(format!("summary={}", truncate_log_chars(delta, 80)));
+    }
+    if typ == "response.reasoning_summary_part.done"
+        && let Some(text) = event.pointer("/part/text").and_then(|v| v.as_str())
+    {
+        parts.push(format!("summary={}", truncate_log_chars(text, 80)));
+    }
+    if typ == "response.incomplete" {
+        if let Some(reason) = incomplete_reason(event) {
+            parts.push(format!("reason={}", reason));
+        }
+        if let Some(status) = event
+            .pointer("/response/status")
+            .and_then(|v| v.as_str())
+            .or_else(|| event.get("status").and_then(|v| v.as_str()))
+        {
+            parts.push(format!("status={}", status));
+        }
+    }
+    if typ == "response.failed" || typ == "error" || typ == "response.error" {
+        parts.push(truncate_log_chars(&stream_error_message(event), 200));
+    }
+    parts.join(" ")
+}
+
+/// `response.incomplete` の理由。無ければ None
+pub fn incomplete_reason(event: &Value) -> Option<String> {
+    event
+        .pointer("/response/incomplete_details/reason")
+        .or_else(|| event.pointer("/incomplete_details/reason"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// completed / incomplete 応答の usage を短い文字列にする
+pub fn format_usage(response: &Value) -> Option<String> {
+    let usage = response.get("usage")?;
+    let input = usage
+        .get("input_tokens")
+        .or_else(|| usage.get("prompt_tokens"))
+        .and_then(|v| v.as_u64());
+    let output = usage
+        .get("output_tokens")
+        .or_else(|| usage.get("completion_tokens"))
+        .and_then(|v| v.as_u64());
+    let total = usage.get("total_tokens").and_then(|v| v.as_u64());
+    if input.is_none() && output.is_none() && total.is_none() {
+        return None;
+    }
+    Some(format!(
+        "input={} output={} total={}",
+        input
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "-".to_string()),
+        output
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "-".to_string()),
+        total
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "-".to_string())
+    ))
+}
+
+/// 最終回答のログ用プレビュー
+pub fn answer_preview(answer: &str) -> String {
+    truncate_log_chars(answer, 80)
 }
 
 fn item_type(item: &Value) -> &str {
@@ -253,6 +407,10 @@ impl ProgressTracker {
     pub fn on_event(&mut self, event: &Value) -> Option<String> {
         let typ = event.get("type").and_then(|v| v.as_str()).unwrap_or("");
 
+        if typ == "response.reasoning_summary_part.added" {
+            // 新しい part は前の要約を置き換える。先頭からの連結はしない
+            self.summary.clear();
+        }
         if typ == "response.reasoning_summary_text.delta" {
             if let Some(delta) = event.get("delta").and_then(|v| v.as_str()) {
                 self.summary.push_str(delta);
@@ -350,6 +508,8 @@ fn rich_tool_progress(item: &Value) -> Option<String> {
 #[derive(Default)]
 pub struct StreamAssembler {
     pub completed_response: Option<Value>,
+    pub incomplete_response: Option<Value>,
+    pub incomplete_reason: Option<String>,
     pub output_text: String,
     pub output_text_done: Option<String>,
     pub failed: Option<String>,
@@ -375,6 +535,9 @@ impl StreamAssembler {
 
         if typ == "response.completed" {
             self.completed_response = event.get("response").cloned().or(Some(event.clone()));
+        } else if typ == "response.incomplete" {
+            self.incomplete_response = event.get("response").cloned().or(Some(event.clone()));
+            self.incomplete_reason = incomplete_reason(&event);
         } else if typ == "response.failed" || typ == "error" || typ == "response.error" {
             self.failed = Some(stream_error_message(&event));
         } else if typ == "response.output_text.delta" {
@@ -390,16 +553,47 @@ impl StreamAssembler {
         Ok(self.progress.on_event(&event))
     }
 
+    pub fn response_status(&self) -> &'static str {
+        if self.failed.is_some() {
+            "failed"
+        } else if self.completed_response.is_some() {
+            "completed"
+        } else if self.incomplete_response.is_some() {
+            "incomplete"
+        } else {
+            "unknown"
+        }
+    }
+
+    pub fn usage_response(&self) -> Option<&Value> {
+        self.completed_response
+            .as_ref()
+            .or(self.incomplete_response.as_ref())
+    }
+
     pub fn finish(self) -> Result<String, String> {
         if let Some(err) = self.failed {
             return Err(err);
         }
-        extract_stream_answer(
-            self.completed_response.as_ref(),
-            self.output_text_done
-                .as_deref()
-                .unwrap_or(self.output_text.as_str()),
-        )
+        let accumulated = self
+            .output_text_done
+            .as_deref()
+            .unwrap_or(self.output_text.as_str());
+        if let Some(completed) = self.completed_response.as_ref() {
+            return extract_stream_answer(Some(completed), accumulated);
+        }
+        if let Some(incomplete) = self.incomplete_response.as_ref() {
+            match extract_stream_answer(Some(incomplete), accumulated) {
+                Ok(answer) => return Ok(answer),
+                Err(_) => {
+                    let reason = self.incomplete_reason.as_deref().unwrap_or("unknown");
+                    return Err(format!(
+                        "xAI response incomplete ({reason}): no usable answer"
+                    ));
+                }
+            }
+        }
+        extract_stream_answer(None, accumulated)
     }
 }
 
@@ -551,9 +745,20 @@ mod tests {
         );
         let long = "あ".repeat(100);
         let formatted = format_reasoning_progress(&long).unwrap();
-        assert!(formatted.starts_with("💭 "));
-        assert!(formatted.ends_with('…'));
+        assert!(formatted.starts_with("💭 …"));
+        assert!(formatted.ends_with('あ'));
         assert_eq!(formatted.chars().count(), 2 + SUMMARY_MAX_CHARS);
+    }
+
+    #[test]
+    fn test_format_reasoning_progress_prefers_latest_sentence() {
+        let text = format!(
+            "{}。最新の考えは天気を一言で答えること",
+            "最初の長い前置き".repeat(8)
+        );
+        let formatted = format_reasoning_progress(&text).unwrap();
+        assert!(formatted.contains("最新の考えは天気を一言で答えること"));
+        assert!(!formatted.contains("最初の長い前置き"));
     }
 
     fn collect_progress(events: &[Value]) -> Vec<String> {
@@ -628,6 +833,35 @@ mod tests {
         );
         // 構造化 JSON の途中トークンは進捗に出さない
         assert!(progress.iter().all(|m| !m.contains("\"answer\"")));
+    }
+
+    #[test]
+    fn test_progress_replaces_reasoning_summary_on_new_part() {
+        let events = vec![
+            serde_json::json!({
+                "type": "response.reasoning_summary_text.delta",
+                "delta": "最初の考え。"
+            }),
+            serde_json::json!({
+                "type": "response.reasoning_summary_part.done",
+                "part": {"text": "最初の考え。"}
+            }),
+            serde_json::json!({"type": "response.reasoning_summary_part.added"}),
+            serde_json::json!({
+                "type": "response.reasoning_summary_text.delta",
+                "delta": "最新の考え。"
+            }),
+            serde_json::json!({
+                "type": "response.reasoning_summary_part.done",
+                "part": {"text": "最新の考え。"}
+            }),
+        ];
+        let progress = collect_progress(&events);
+        assert_eq!(
+            progress,
+            vec!["💭 最初の考え。".to_string(), "💭 最新の考え。".to_string()]
+        );
+        assert!(progress.iter().all(|m| !m.contains("最初の考え。最新")));
     }
 
     #[test]
@@ -734,6 +968,69 @@ mod tests {
             extract_stream_answer(Some(&completed), leaked).unwrap(),
             "秘密の回答"
         );
+    }
+
+    #[test]
+    fn test_assembler_incomplete_extracts_usable_answer() {
+        let mut asm = StreamAssembler::new();
+        asm.push_data(
+            &serde_json::json!({
+                "type": "response.incomplete",
+                "response": {
+                    "status": "incomplete",
+                    "incomplete_details": {"reason": "max_output_tokens"},
+                    "output": [{
+                        "type": "message",
+                        "content": [{"type": "output_text", "text": structured("途中まで")}]
+                    }],
+                    "usage": {"input_tokens": 10, "output_tokens": 20, "total_tokens": 30}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(asm.response_status(), "incomplete");
+        assert_eq!(
+            format_usage(asm.usage_response().unwrap()).as_deref(),
+            Some("input=10 output=20 total=30")
+        );
+        assert_eq!(asm.finish().unwrap(), "途中まで");
+    }
+
+    #[test]
+    fn test_assembler_incomplete_without_answer_is_error() {
+        let mut asm = StreamAssembler::new();
+        asm.push_data(
+            &serde_json::json!({
+                "type": "response.incomplete",
+                "response": {
+                    "status": "incomplete",
+                    "incomplete_details": {"reason": "max_output_tokens"}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let err = asm.finish().unwrap_err();
+        assert!(err.contains("incomplete"));
+        assert!(err.contains("max_output_tokens"));
+    }
+
+    #[test]
+    fn test_sse_log_line_includes_elapsed_and_tool_detail() {
+        let event = serde_json::json!({
+            "type": "response.output_item.done",
+            "item": {
+                "type": "web_search_call",
+                "action": {"type": "search", "query": "東京 今日の天気"}
+            }
+        });
+        let line = format_sse_log_line(12.34, &event);
+        assert!(line.starts_with("[Grok] +12.3s "));
+        assert!(line.contains("response.output_item.done"));
+        assert!(line.contains("web_search_call"));
+        assert!(line.contains("query=東京 今日の天気"));
+        assert!(!line.contains("base64"));
     }
 
     #[test]
