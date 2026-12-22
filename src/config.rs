@@ -42,10 +42,10 @@ pub enum Mode {
     Echo,
     /// Grok で翻訳してから出力
     Translate,
-    /// Grok (QuestionAgent) に質問して回答を出力
+    /// Grok (QuestionAgent) に質問して回答を出力。
+    /// 旧「写真質問」(`photo` / `Photo`) は質問モードとして読む
+    #[serde(alias = "photo", alias = "Photo")]
     Question,
-    /// 最新の VRChat 写真を付けて Grok に質問する
-    Photo,
 }
 
 /// 翻訳モードで使う Grok のモデル。設定画面には表示名だけを出し、
@@ -167,7 +167,7 @@ pub struct Config {
     /// 質問モードではかけない(質問のプロンプトが音声認識ノイズを前提にしているため)
     #[serde(default)]
     pub proofread_enabled: bool,
-    /// 加工モード(エコー/翻訳/質問/写真質問)
+    /// 加工モード(エコー/翻訳/質問)
     #[serde(default)]
     pub mode: Mode,
     /// 翻訳先言語の候補。先頭が初期選択。設定画面で `/` 区切りで編集する
@@ -200,9 +200,12 @@ pub struct Config {
     /// VR パネル右端の A/B/X/Y ボタン(アバターパラメーター)
     #[serde(default = "crate::avatar_buttons::default_buttons")]
     pub avatar_buttons: [crate::avatar_buttons::AvatarButton; 4],
-    /// VRChat のスクリーンショット置き場。写真質問モードで最新の画像を探す
+    /// VRChat のスクリーンショット置き場。質問モードで最近の画像を探す
     #[serde(default = "default_vrchat_photo_dir")]
     pub vrchat_photo_dir: String,
+    /// 質問モードで写真を自動添付する有効時間(秒)。0 で無効
+    #[serde(default = "default_vrchat_photo_recent_secs")]
+    pub vrchat_photo_recent_secs: u64,
 }
 
 fn default_silence_duration_secs() -> f32 {
@@ -264,6 +267,22 @@ pub fn default_vrchat_photo_dir() -> String {
     r"C:\Users\cympf\OneDrive\画像\VRChat".to_string()
 }
 
+/// 質問モードで写真を自動添付する既定の有効時間(秒)
+pub fn default_vrchat_photo_recent_secs() -> u64 {
+    20
+}
+
+/// 設定画面の秒数。空・不正は既定の 20。0 は自動添付オフ
+pub fn parse_vrchat_photo_recent_secs(text: &str) -> u64 {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return default_vrchat_photo_recent_secs();
+    }
+    trimmed
+        .parse()
+        .unwrap_or_else(|_| default_vrchat_photo_recent_secs())
+}
+
 /// おかしな値(0、負、巨大)で SteamVR に渡さないように丸める
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn clamp_overlay_width_m(w: f32) -> f32 {
@@ -298,6 +317,7 @@ impl Default for Config {
             shortcut_key: default_shortcut_key(),
             avatar_buttons: crate::avatar_buttons::default_buttons(),
             vrchat_photo_dir: default_vrchat_photo_dir(),
+            vrchat_photo_recent_secs: default_vrchat_photo_recent_secs(),
         }
     }
 }
@@ -491,9 +511,10 @@ mod tests {
             serde_json::to_string(&Mode::Question).unwrap(),
             "\"question\""
         );
-        assert_eq!(serde_json::to_string(&Mode::Photo).unwrap(), "\"photo\"");
         let photo: Mode = serde_json::from_str("\"photo\"").unwrap();
-        assert_eq!(photo, Mode::Photo);
+        assert_eq!(photo, Mode::Question);
+        let photo_cap: Mode = serde_json::from_str("\"Photo\"").unwrap();
+        assert_eq!(photo_cap, Mode::Question);
     }
 
     #[test]
@@ -509,8 +530,47 @@ mod tests {
         );
         let config: Config =
             serde_json::from_str(r#"{"mode":"photo","vrchat_photo_dir":"D:\\shots"}"#).unwrap();
-        assert_eq!(config.mode, Mode::Photo);
+        assert_eq!(config.mode, Mode::Question);
         assert_eq!(config.vrchat_photo_dir, r"D:\shots");
+    }
+
+    #[test]
+    fn test_photo_mode_migrates_to_question() {
+        for raw in [
+            r#"{"mode":"photo"}"#,
+            r#"{"mode":"Photo"}"#,
+            r#"{"mode": "photo", "vrchat_photo_dir": "D:\\shots"}"#,
+        ] {
+            let config = Config::migrate_and_parse(raw).unwrap();
+            assert_eq!(config.mode, Mode::Question, "{}", raw);
+        }
+        let saved = serde_json::to_string(&Config {
+            mode: Mode::Question,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(saved.contains("\"mode\":\"question\""));
+        assert!(!saved.contains("\"mode\":\"photo\""));
+    }
+
+    #[test]
+    fn test_vrchat_photo_recent_secs_default_and_missing_field() {
+        assert_eq!(Config::default().vrchat_photo_recent_secs, 20);
+        let config: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(config.vrchat_photo_recent_secs, 20);
+        let config: Config = serde_json::from_str(r#"{"vrchat_photo_recent_secs":0}"#).unwrap();
+        assert_eq!(config.vrchat_photo_recent_secs, 0);
+        let config: Config = serde_json::from_str(r#"{"vrchat_photo_recent_secs":45}"#).unwrap();
+        assert_eq!(config.vrchat_photo_recent_secs, 45);
+    }
+
+    #[test]
+    fn test_parse_vrchat_photo_recent_secs() {
+        assert_eq!(parse_vrchat_photo_recent_secs("20"), 20);
+        assert_eq!(parse_vrchat_photo_recent_secs(" 0 "), 0);
+        assert_eq!(parse_vrchat_photo_recent_secs(""), 20);
+        assert_eq!(parse_vrchat_photo_recent_secs("abc"), 20);
+        assert_eq!(parse_vrchat_photo_recent_secs("-1"), 20);
     }
 
     #[test]
@@ -522,6 +582,7 @@ mod tests {
             config.vrchat_photo_dir,
             r"C:\Users\cympf\OneDrive\画像\VRChat"
         );
+        assert_eq!(config.vrchat_photo_recent_secs, 20);
     }
 
     #[test]

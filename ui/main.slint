@@ -64,13 +64,13 @@ component LevelBar inherits Rectangle {
     }
 }
 
-// モード切り替えの4連ボタン
+// モード切り替えの3連ボタン
 component ModeSegment inherits HorizontalLayout {
-    in-out property <int> mode: 0; // 0=エコー 1=翻訳 2=質問 3=写真質問
+    in-out property <int> mode: 0; // 0=エコー 1=翻訳 2=質問
     callback mode-changed(int);
 
     spacing: 0px;
-    for label[i] in ["エコー", "翻訳", "質問 (AI)", "写真質問"]: Button {
+    for label[i] in ["エコー", "翻訳", "質問 (AI)"]: Button {
         text: label;
         // checkable だとボタン自身が checked を持って複数選択状態になるので、
         // 選択中は primary の色で表すだけにする
@@ -216,7 +216,7 @@ export component MainWindow inherits Window {
     in-out property <bool> vrchat-enabled: false;
     in-out property <bool> proofread-enabled: false;
     in-out property <int> mode: 0;
-    // 写真質問モードのとき、最新スクショの時刻(例: 21:34:12)
+    // 質問モードで最近の写真があるときの表示(例: 写真添付あり (21:34:12))
     in property <string> photo-label: "";
     // 翻訳先言語の候補(設定ページで編集)と現在の選択
     in property <[string]> lang-list: [];
@@ -240,8 +240,10 @@ export component MainWindow inherits Window {
     in-out property <int> translate-model-index: 0;
     // 録音開始/停止のグローバルショートカットキー(空で無効)
     in-out property <string> shortcut-key: "";
-    // VRChat スクリーンショットのフォルダ(写真質問モード)
+    // VRChat スクリーンショットのフォルダ(質問モードの写真自動添付)
     in-out property <string> vrchat-photo-dir: "";
+    // 写真自動添付の有効時間(秒)。0 で無効
+    in-out property <string> vrchat-photo-recent-secs: "20";
     // 自動キャリブレーション
     in-out property <bool> calib-active: false;
     in-out property <string> calib-guide: "";
@@ -393,8 +395,8 @@ export component MainWindow inherits Window {
                         selected(v) => { root.set-lang-selected(v); }
                     }
                 }
-                if mode == 3: Text {
-                    text: photo-label == "" ? "最新の写真: —" : "最新の写真: " + photo-label;
+                if mode == 2 && photo-label != "": Text {
+                    text: photo-label;
                     font-size: 12px;
                     color: #aaaaaa;
                 }
@@ -472,10 +474,17 @@ export component MainWindow inherits Window {
                     placeholder-text: "例: F9, Ctrl+Shift+R";
                 }
 
-                Text { text: "VRChat の写真フォルダ (写真質問モード):"; }
+                Text { text: "VRChat の写真フォルダ (質問モードの自動添付):"; }
                 LineEdit {
                     text <=> root.vrchat-photo-dir;
                     placeholder-text: "C:\\Users\\...\\VRChat";
+                }
+
+                Text { text: "写真自動添付の有効時間 (秒) / 0で無効:"; }
+                LineEdit {
+                    text <=> root.vrchat-photo-recent-secs;
+                    placeholder-text: "20";
+                    input-type: decimal;
                 }
 
                 Text { text: "翻訳先言語の候補 (/ 区切り、先頭が初期選択):"; }

@@ -220,12 +220,12 @@ struct App {
     /// タスクトレイのアイコン。終了時に隠すために持つ
     tray: Option<slint::Weak<VoxtypeTray>>,
 
-    /// 写真質問モードで出す最新スクショの時刻ラベル
+    /// 質問モードで最近の写真があるときの表示
     photo_label: String,
-    /// 最新写真ラベルの裏取り。tick を止めない
+    /// 最近写真ラベルの裏取り。tick を止めない
     photo_label_rx: Option<Receiver<String>>,
     last_photo_refresh: Option<Instant>,
-    last_photo_mode: bool,
+    last_photo_watch: bool,
 }
 
 impl App {
@@ -272,7 +272,7 @@ impl App {
             photo_label: String::new(),
             photo_label_rx: None,
             last_photo_refresh: None,
-            last_photo_mode: false,
+            last_photo_watch: false,
         };
         app.register_shortcut();
         app
@@ -715,6 +715,7 @@ impl App {
             let translate_format = self.config.translate_format.clone();
             let question_format = self.config.question_format.clone();
             let photo_dir = self.config.vrchat_photo_dir.clone();
+            let photo_recent_secs = self.config.vrchat_photo_recent_secs;
             let raw = text;
             // 翻訳・質問モードでは結果を待たず、まずソースを VRChat へ送る。
             // 結果が来たらフォーマット済みの文でもう一度送り直す(chatbox は上書き表示)
@@ -759,30 +760,12 @@ impl App {
                             } else {
                                 raw
                             };
-                            let answer = client.question(&source)?;
-                            Ok(grok::render_template(
-                                &question_format,
+                            let answer = question_with_optional_photo(
+                                &client,
                                 &source,
-                                "",
-                                &answer,
-                            ))
-                        }
-                        Mode::Photo => {
-                            let source = if proofread {
-                                client.correct(&raw)?
-                            } else {
-                                raw
-                            };
-                            let photo = vrchat_photo::prepare_latest_photo(std::path::Path::new(
                                 &photo_dir,
-                            ))?;
-                            crate::log!(
-                                "[Photo] {} QR={}枚",
-                                photo.path.display(),
-                                photo.qr_codes.len()
-                            );
-                            let answer =
-                                client.ask_with_photo(&source, &photo.data_url, &photo.qr_codes)?;
+                                photo_recent_secs,
+                            )?;
                             Ok(grok::render_template(
                                 &question_format,
                                 &source,
@@ -799,7 +782,6 @@ impl App {
                 Mode::Echo => "校正中...".to_string(),
                 Mode::Translate => "翻訳中...".to_string(),
                 Mode::Question => "質問中...".to_string(),
-                Mode::Photo => "写真質問中...".to_string(),
             };
         }
         self.push_steamvr_snapshot();
@@ -847,7 +829,7 @@ impl App {
                 &self.processed_output,
                 &self.avatar_states,
             );
-            if self.config.mode == Mode::Photo {
+            if self.config.mode == Mode::Question {
                 snapshot.photo_label = self.photo_label.clone();
             }
             let _ = overlay.snapshot_tx.send(snapshot);
@@ -891,7 +873,7 @@ impl App {
             }
             OverlayAction::SetMode(mode) => {
                 self.config.mode = mode;
-                self.last_photo_refresh = None;
+                self.invalidate_photo_label();
             }
             OverlayAction::CallQvPen => {
                 if let Err(e) = auto_input::call_qvpen() {
@@ -940,7 +922,6 @@ impl App {
             Mode::Echo => 0,
             Mode::Translate => 1,
             Mode::Question => 2,
-            Mode::Photo => 3,
         });
         let langs: Vec<slint::SharedString> = self
             .config
@@ -956,7 +937,7 @@ impl App {
     /// 状態 → UI(表示物)。毎 tick 呼ぶ
     fn sync_display_to_ui(&self, window: &MainWindow) {
         window.set_status_text(self.status_message.clone().into());
-        window.set_photo_label(if self.config.mode == Mode::Photo {
+        window.set_photo_label(if self.config.mode == Mode::Question {
             self.photo_label.clone().into()
         } else {
             "".into()
@@ -1011,7 +992,7 @@ impl App {
         }
     }
 
-    /// 写真質問モードのとき、最新スクショの時刻を裏で取り直す。50ms tick は止めない
+    /// 質問モードで最近の写真があるか、裏で取り直す。50ms tick は止めない
     fn tick_photo_label(&mut self) {
         if let Some(rx) = &self.photo_label_rx
             && let Ok(label) = rx.try_recv()
@@ -1021,33 +1002,41 @@ impl App {
             self.push_steamvr_snapshot();
         }
 
-        let photo_mode = self.config.mode == Mode::Photo;
-        if !photo_mode {
-            if self.last_photo_mode {
+        let watching =
+            self.config.mode == Mode::Question && self.config.vrchat_photo_recent_secs > 0;
+        if !watching {
+            if self.last_photo_watch {
                 self.photo_label.clear();
                 self.photo_label_rx = None;
             }
-            self.last_photo_mode = false;
+            self.last_photo_watch = false;
             return;
         }
-        let switched = !self.last_photo_mode;
-        self.last_photo_mode = true;
+        let switched = !self.last_photo_watch;
+        self.last_photo_watch = true;
         let due = self
             .last_photo_refresh
-            .map(|t| t.elapsed() >= std::time::Duration::from_secs(2))
+            .map(|t| t.elapsed() >= std::time::Duration::from_secs(1))
             .unwrap_or(true);
         if self.photo_label_rx.is_some() || (!switched && !due) {
             return;
         }
         self.last_photo_refresh = Some(Instant::now());
         let dir = self.config.vrchat_photo_dir.clone();
+        let window = self.config.vrchat_photo_recent_secs;
         let (tx, rx) = channel::<String>();
         std::thread::spawn(move || {
-            let label =
-                vrchat_photo::latest_photo_label(std::path::Path::new(&dir)).unwrap_or_default();
+            let label = vrchat_photo::recent_photo_indicator(std::path::Path::new(&dir), window);
             let _ = tx.send(label);
         });
         self.photo_label_rx = Some(rx);
+    }
+
+    /// 設定やモードが変わったら、写真ラベルのキャッシュを捨ててすぐ取り直す
+    fn invalidate_photo_label(&mut self) {
+        self.last_photo_refresh = None;
+        self.photo_label.clear();
+        self.photo_label_rx = None;
     }
 
     /// A/B/X/Y の設定の窓を開く。保存できたら config に書いて VR にも反映する
@@ -1203,10 +1192,9 @@ fn wire_callbacks(window: &MainWindow, app: &Rc<RefCell<App>>) {
             app.config.mode = match m {
                 1 => Mode::Translate,
                 2 => Mode::Question,
-                3 => Mode::Photo,
                 _ => Mode::Echo,
             };
-            app.last_photo_refresh = None;
+            app.invalidate_photo_label();
             app.persist_and_push(&window);
         });
     }
@@ -1256,6 +1244,9 @@ fn wire_callbacks(window: &MainWindow, app: &Rc<RefCell<App>>) {
             window.set_translate_model_index(app.config.translate_model.index() as i32);
             window.set_shortcut_key(app.config.shortcut_key.clone().into());
             window.set_vrchat_photo_dir(app.config.vrchat_photo_dir.clone().into());
+            window.set_vrchat_photo_recent_secs(
+                app.config.vrchat_photo_recent_secs.to_string().into(),
+            );
             window.set_show_settings(true);
         });
     }
@@ -1297,7 +1288,10 @@ fn wire_callbacks(window: &MainWindow, app: &Rc<RefCell<App>>) {
             } else {
                 photo_dir
             };
-            app.last_photo_refresh = None;
+            app.config.vrchat_photo_recent_secs = crate::config::parse_vrchat_photo_recent_secs(
+                &window.get_vrchat_photo_recent_secs(),
+            );
+            app.invalidate_photo_label();
             app.register_shortcut();
             if let Err(e) = app.config.save() {
                 crate::log!("Failed to save config: {}", e);
@@ -1336,7 +1330,38 @@ fn wire_callbacks(window: &MainWindow, app: &Rc<RefCell<App>>) {
     }
 }
 
-/// `--photo-question "<prompt>"`: 設定を読み、最新写真を付けて Grok に聞き、結果を出す
+/// 質問モード。最近の写真があれば付け、無ければテキストだけで聞く
+fn question_with_optional_photo(
+    client: &grok::GrokClient,
+    source: &str,
+    photo_dir: &str,
+    recent_secs: u64,
+) -> Result<String, String> {
+    if recent_secs == 0 {
+        return client.question(source);
+    }
+    match vrchat_photo::prepare_recent_photo(std::path::Path::new(photo_dir), recent_secs) {
+        Ok(Some(photo)) => {
+            crate::log!(
+                "[Photo] {} QR={}枚",
+                photo.path.display(),
+                photo.qr_codes.len()
+            );
+            client.ask_with_photo(source, &photo.data_url, &photo.qr_codes)
+        }
+        Ok(None) => client.question(source),
+        Err(e) => {
+            crate::log!(
+                "[Photo] 最近の写真を読めないのでテキストだけで質問する: {}",
+                e
+            );
+            client.question(source)
+        }
+    }
+}
+
+/// `--photo-question "<prompt>"`: 設定を読み、最新写真を付けて Grok に聞き、結果を出す。
+/// 秒数制限は見ない
 fn run_photo_question_cli(prompt: &str) -> Result<(), String> {
     if prompt.trim().is_empty() {
         return Err("使い方: voxtype --photo-question \"これは何?\"".to_string());
