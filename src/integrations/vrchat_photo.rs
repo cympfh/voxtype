@@ -1,4 +1,4 @@
-//! VRChat のスクリーンショットを探し、写真質問用に縮小・QR 解読する。
+//! VRChat のスクリーンショットを探し、質問モードの写真添付用に縮小・QR 解読する。
 //! 画像処理は純 Rust (`image` / `rqrr`) だけで、外部の magick には依存しない。
 
 use std::fs;
@@ -18,7 +18,7 @@ pub const JPEG_QUALITY: u8 = 88;
 const READ_ATTEMPTS: u32 = 3;
 const READ_RETRY_DELAY: Duration = Duration::from_millis(150);
 
-/// 写真質問に渡す、最新スクショ1枚分
+/// 質問に渡す、最新スクショ1枚分
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedPhoto {
     pub path: PathBuf,
@@ -42,24 +42,39 @@ fn collect_images(
     dir: &Path,
     best: &mut Option<(SystemTime, String, PathBuf)>,
 ) -> Result<(), String> {
-    let entries = fs::read_dir(dir)
-        .map_err(|e| format!("写真フォルダを読めない: {} ({})", dir.display(), e))?;
+    collect_images_inner(dir, best, true)
+}
+
+fn collect_images_inner(
+    dir: &Path,
+    best: &mut Option<(SystemTime, String, PathBuf)>,
+    root: bool,
+) -> Result<(), String> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if root => {
+            return Err(format!("写真フォルダを読めない: {} ({})", dir.display(), e));
+        }
+        Err(_) => return Ok(()),
+    };
     for entry in entries {
-        let entry = entry.map_err(|e| format!("写真フォルダの読み込みに失敗: {}", e))?;
+        let Ok(entry) = entry else {
+            continue;
+        };
         let path = entry.path();
-        let file_type = entry
-            .file_type()
-            .map_err(|e| format!("{} の種類が分からない: {}", path.display(), e))?;
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
         if file_type.is_dir() {
-            collect_images(&path, best)?;
+            let _ = collect_images_inner(&path, best, false);
             continue;
         }
         if !file_type.is_file() || !is_image_path(&path) {
             continue;
         }
-        let meta = entry
-            .metadata()
-            .map_err(|e| format!("{} の情報を取れない: {}", path.display(), e))?;
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
         let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
         let name = path
             .file_name()
@@ -76,6 +91,26 @@ fn collect_images(
         }
     }
     Ok(())
+}
+
+/// mtime が `now` から `window_secs` 秒以内か。未来の mtime は時計ずれとして最近とみなす
+pub fn photo_mtime_is_recent(mtime: SystemTime, now: SystemTime, window_secs: u64) -> bool {
+    if window_secs == 0 {
+        return false;
+    }
+    now.duration_since(mtime)
+        .map(|d| d.as_secs() <= window_secs)
+        .unwrap_or(true)
+}
+
+/// 最新写真が `window_secs` 秒以内ならそのパス。0・無し・古いときは None
+pub fn find_recent_photo(dir: &Path, window_secs: u64, now: SystemTime) -> Option<PathBuf> {
+    if window_secs == 0 {
+        return None;
+    }
+    let path = find_latest_photo(dir).ok()?;
+    let mtime = fs::metadata(&path).ok()?.modified().ok()?;
+    photo_mtime_is_recent(mtime, now, window_secs).then_some(path)
 }
 
 fn is_image_path(path: &Path) -> bool {
@@ -129,7 +164,7 @@ fn mtime_hms(path: &Path) -> Option<String> {
 }
 
 /// 最新写真を読み、QR を解読し、長辺 1280 以下の JPEG data URL にする。
-/// VRChat がまだ書き込み中なら少し待ってやり直す
+/// VRChat がまだ書き込み中なら少し待ってやり直す。`--photo-question` 用で秒数制限は見ない
 pub fn prepare_latest_photo(dir: &Path) -> Result<PreparedPhoto, String> {
     prepare_latest_photo_with_retry(dir, READ_ATTEMPTS, READ_RETRY_DELAY)
 }
@@ -140,10 +175,43 @@ pub fn prepare_latest_photo_with_retry(
     delay: Duration,
 ) -> Result<PreparedPhoto, String> {
     let path = find_latest_photo(dir)?;
+    prepare_photo_file_with_retry(&path, attempts, delay)
+}
+
+/// 質問モード用。`window_secs` 以内の最新写真だけ整える。
+/// 無し・古い・window 0 は `Ok(None)`。見つかったのに読めないときは `Err`
+pub fn prepare_recent_photo(dir: &Path, window_secs: u64) -> Result<Option<PreparedPhoto>, String> {
+    prepare_recent_photo_at(
+        dir,
+        window_secs,
+        SystemTime::now(),
+        READ_ATTEMPTS,
+        READ_RETRY_DELAY,
+    )
+}
+
+pub fn prepare_recent_photo_at(
+    dir: &Path,
+    window_secs: u64,
+    now: SystemTime,
+    attempts: u32,
+    delay: Duration,
+) -> Result<Option<PreparedPhoto>, String> {
+    let Some(path) = find_recent_photo(dir, window_secs, now) else {
+        return Ok(None);
+    };
+    prepare_photo_file_with_retry(&path, attempts, delay).map(Some)
+}
+
+fn prepare_photo_file_with_retry(
+    path: &Path,
+    attempts: u32,
+    delay: Duration,
+) -> Result<PreparedPhoto, String> {
     let mut last_err = String::new();
     let attempts = attempts.max(1);
     for i in 0..attempts {
-        match prepare_photo_file(&path) {
+        match prepare_photo_file(path) {
             Ok(prepared) => return Ok(prepared),
             Err(e) => {
                 last_err = e;
@@ -156,7 +224,7 @@ pub fn prepare_latest_photo_with_retry(
     Err(last_err)
 }
 
-/// 指定ファイルを写真質問用に整える
+/// 指定ファイルを質問の写真添付用に整える
 pub fn prepare_photo_file(path: &Path) -> Result<PreparedPhoto, String> {
     let bytes = fs::read(path).map_err(|e| format!("{} を読めない: {}", path.display(), e))?;
     let img = decode_image(&bytes, path)?;
@@ -233,9 +301,15 @@ pub fn decode_qr_codes(img: &DynamicImage) -> Vec<String> {
     out
 }
 
-/// UI 向け。最新写真の時刻ラベル。フォルダが無い・写真が無いときは None
-pub fn latest_photo_label(dir: &Path) -> Option<String> {
-    find_latest_photo(dir).ok().map(|p| timestamp_label(&p))
+/// UI 向け。最近の写真があるとき `写真添付あり (HH:MM:SS)`。それ以外は空
+pub fn recent_photo_indicator(dir: &Path, window_secs: u64) -> String {
+    recent_photo_indicator_at(dir, window_secs, SystemTime::now())
+}
+
+pub fn recent_photo_indicator_at(dir: &Path, window_secs: u64, now: SystemTime) -> String {
+    find_recent_photo(dir, window_secs, now)
+        .map(|p| format!("写真添付あり ({})", timestamp_label(&p)))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -427,6 +501,120 @@ mod tests {
         write_png(&path, 16, 16, [4, 5, 6]);
         let prepared = prepare_latest_photo_with_retry(&root, 3, Duration::from_millis(0)).unwrap();
         assert_eq!(prepared.path, path);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn recent_photo_within_window_is_some_and_older_is_none() {
+        let root = temp_dir("recent");
+        let path = root.join("VRChat_2026-12-01_21-34-12.349_8x8.png");
+        write_png(&path, 8, 8, [1, 2, 3]);
+        let now = SystemTime::now();
+
+        set_mtime_ago(&path, now, 5);
+        assert_eq!(
+            find_recent_photo(&root, 20, now).as_deref(),
+            Some(path.as_path())
+        );
+
+        set_mtime_ago(&path, now, 21);
+        assert_eq!(find_recent_photo(&root, 20, now), None);
+
+        set_mtime_ago(&path, now, 20);
+        assert_eq!(
+            find_recent_photo(&root, 20, now).as_deref(),
+            Some(path.as_path())
+        );
+
+        set_mtime_ago(&path, now, 1);
+        assert_eq!(find_recent_photo(&root, 0, now), None);
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn future_mtime_counts_as_recent() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        let future = now + Duration::from_secs(3);
+        assert!(photo_mtime_is_recent(future, now, 20));
+        assert!(!photo_mtime_is_recent(future, now, 0));
+        assert!(photo_mtime_is_recent(
+            now - Duration::from_secs(20),
+            now,
+            20
+        ));
+        assert!(!photo_mtime_is_recent(
+            now - Duration::from_secs(21),
+            now,
+            20
+        ));
+    }
+
+    #[test]
+    fn recent_indicator_shows_timestamp_only_when_recent() {
+        let root = temp_dir("indicator");
+        let path = root.join("VRChat_2026-12-01_21-34-12.349_8x8.png");
+        write_png(&path, 8, 8, [1, 2, 3]);
+        let now = SystemTime::now();
+        set_mtime_ago(&path, now, 2);
+        assert_eq!(
+            recent_photo_indicator_at(&root, 20, now),
+            "写真添付あり (21:34:12)"
+        );
+        set_mtime_ago(&path, now, 30);
+        assert_eq!(recent_photo_indicator_at(&root, 20, now), "");
+        assert_eq!(recent_photo_indicator_at(&root, 0, now), "");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn prepare_recent_skips_old_photo_and_errors_on_unreadable_recent() {
+        let root = temp_dir("prepare-recent");
+        let path = root.join("VRChat_2026-12-01_01-02-03.000_16x16.png");
+        write_png(&path, 16, 16, [4, 5, 6]);
+        let now = SystemTime::now();
+        set_mtime_ago(&path, now, 40);
+        let skipped = prepare_recent_photo_at(&root, 20, now, 2, Duration::from_millis(0)).unwrap();
+        assert!(skipped.is_none());
+
+        fs::write(&path, b"not-an-image").unwrap();
+        set_mtime_ago(&path, now, 1);
+        let err = prepare_recent_photo_at(&root, 20, now, 2, Duration::from_millis(0)).unwrap_err();
+        assert!(
+            err.contains("画像として開けない") || err.contains("読めない"),
+            "{err}"
+        );
+        fs::remove_dir_all(&root).ok();
+    }
+
+    fn set_mtime_ago(path: &Path, now: SystemTime, secs: u64) {
+        let file = File::options().write(true).open(path).unwrap();
+        file.set_modified(now - Duration::from_secs(secs)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_subdir_is_skipped() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_dir("unreadable");
+        let good = root.join("ok.png");
+        write_png(&good, 8, 8, [1, 2, 3]);
+        set_mtime(&good, 1_000);
+        let locked = root.join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        let hidden = locked.join("hidden.png");
+        write_png(&hidden, 8, 8, [9, 9, 9]);
+        set_mtime(&hidden, 9_000);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = fs::read_dir(&locked).is_ok();
+        let latest = find_latest_photo(&root);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).ok();
+        if readable {
+            // root だと 000 でも読めるので、この環境では判定しない
+            fs::remove_dir_all(&root).ok();
+            return;
+        }
+        assert_eq!(latest.unwrap(), good);
         fs::remove_dir_all(&root).ok();
     }
 }

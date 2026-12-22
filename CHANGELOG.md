@@ -7,9 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
+### Changed
 
-- 加工モードに「写真質問」を追加した。最新の VRChat スクリーンショットを付けて Grok に聞き、質問モードと同じ形式で出力する。「これは何?」「これ翻訳して」のように写真と言わなくても、指示語は添付写真を指す。設定画面で写真フォルダを変えられる。確認用に `voxtype --photo-question "これは何?"` でも同じ処理を試せる。送信用画像の長辺は 1280px までにする
+- 「写真質問」モードをやめ、質問モードに統合した。質問したとき、`vrchat_photo_dir` の最新写真が `vrchat_photo_recent_secs` 秒以内(既定 20、0 で無効)なら自動で添付する。古い設定の `"mode": "photo"` は質問として読む。最近の写真があるときだけ「写真添付あり (時刻)」を出す。確認用の `voxtype --photo-question` は秒数制限なしで最新写真を使う
+
+### Fixed
+
+- 質問モードで、構造化出力の JSON (`context` / `citation` / `answer`) がそのまま VRChat に送られることがあった。複数の message、markdown フェンス、前後の文章、トップレベルの `output_text` からも `answer` だけを取り出す
 
 ## [0.12.0] - 2026-11-19
 

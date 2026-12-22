@@ -5,7 +5,7 @@
 //! eliza-agent-server (https://github.com/cympfh/eliza-agent-server) の
 //! TranslatorAgent / QuestionAgent を移植したもの。memory は持ち込まない。
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::config::TranslateModel;
 
@@ -80,7 +80,7 @@ web_search, x_search を使って、ユーザーの質問に答えることが�
 - answer: ユーザーへの最終回答文だけ。URL・出典表記・前置きを含めない
 </instruction>";
 
-/// 写真質問。最新の VRChat スクショが必ず添付される前提。
+/// 質問モードで最近の VRChat スクショが添付されたとき。
 /// 「これ」「この〜」は添付写真を指す
 const PHOTO_QUESTION_PROMPT: &str = "\
 <role>
@@ -106,7 +106,7 @@ const PHOTO_QUESTION_PROMPT: &str = "\
 あなたとユーザーは VRChat の中にいます。
 ユーザーは VRChat の中から speech-to-text であなたに話しかけています。
 音声認識の誤りがあるかもしれませんが、ユーザーの発言はあたかも音声であるかのように理解し、ユーザーの意図を汲み取る必要があります。
-最新の VRChat スクリーンショットが必ず1枚添付されています。ユーザーが「写真」と言わなくても、写真質問モードでは常にこの画像を見て答えてください。
+最近の VRChat スクリーンショットが1枚添付されています。ユーザーが「写真」と言わなくても、この画像を見て答えてください。
 「これ」「この〜」「それ」「あれ」などの指示語は、添付された VRChat の写真を指します。
 
 あなたからユーザーへの最終的な返答は、テキストチャットで行います。
@@ -332,7 +332,7 @@ impl GrokClient {
         self.post_responses(&request)
     }
 
-    /// 写真質問: 最新スクショの data URL と、あればローカル QR 解読結果を付けて
+    /// 質問に最近のスクショの data URL と、あればローカル QR 解読結果を付けて
     /// Responses API に聞く。モデル・エンドポイントは質問モードと同じ
     pub fn ask_with_photo(
         &self,
@@ -506,6 +506,76 @@ pub fn photo_question_request(
     serde_json::to_value(&request).expect("photo question request")
 }
 
+/// 構造化出力の JSON から `answer` だけ取り出す。
+/// 素の JSON、markdown フェンス、前後の文章が付いた JSON を順に試す
+pub fn extract_answer_field(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(answer) = answer_from_json_str(trimmed) {
+        return Some(answer);
+    }
+    if let Some(stripped) = strip_markdown_fences(trimmed) {
+        let inner = stripped.trim();
+        if let Some(answer) = answer_from_json_str(inner) {
+            return Some(answer);
+        }
+        if let Some(answer) = extract_answer_from_json_slice(inner) {
+            return Some(answer);
+        }
+    }
+    extract_answer_from_json_slice(trimmed)
+}
+
+fn answer_from_value(v: &serde_json::Value) -> Option<String> {
+    v.get("answer")
+        .and_then(|a| a.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn answer_from_json_str(text: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    answer_from_value(&v)
+}
+
+/// ```` ```json ... ``` ```` / ```` ``` ... ``` ```` を剥がす
+fn strip_markdown_fences(text: &str) -> Option<&str> {
+    let trimmed = text.trim();
+    let rest = trimmed.strip_prefix("```")?;
+    let rest = rest
+        .strip_prefix("json")
+        .or_else(|| rest.strip_prefix("JSON"))
+        .unwrap_or(rest);
+    let rest = rest.strip_prefix('\n').unwrap_or(rest);
+    let rest = rest.trim();
+    Some(rest.strip_suffix("```").unwrap_or(rest).trim())
+}
+
+/// 前後に文章があっても、`"answer"` を含む `{` … `}` を探す
+fn extract_answer_from_json_slice(text: &str) -> Option<String> {
+    let mut search_from = 0;
+    while let Some(rel) = text[search_from..].find('{') {
+        let start = search_from + rel;
+        let slice = &text[start..];
+        if slice.contains("\"answer\"")
+            && let Some(answer) = answer_from_json_prefix(slice)
+        {
+            return Some(answer);
+        }
+        search_from = start + 1;
+    }
+    None
+}
+
+fn answer_from_json_prefix(text: &str) -> Option<String> {
+    let mut de = serde_json::Deserializer::from_str(text);
+    let v = serde_json::Value::deserialize(&mut de).ok()?;
+    answer_from_value(&v)
+}
+
 fn parse_responses_answer(raw: &str) -> Result<String, String> {
     let body: serde_json::Value = serde_json::from_str(raw)
         .map_err(|e| format!("Failed to parse xAI response: {}. Body was: {}", e, raw))?;
@@ -528,24 +598,31 @@ fn parse_responses_answer(raw: &str) -> Result<String, String> {
             }
         }
     }
+    // ツール利用後の最後の message が構造化 JSON になりやすいので後ろから見る
+    for text in texts.iter().rev() {
+        if let Some(answer) = extract_answer_field(text) {
+            return Ok(answer);
+        }
+    }
     let joined = texts.join("\n");
     let joined = joined.trim();
     if !joined.is_empty() {
-        // 構造化出力の JSON から answer だけ取り出す。context/citation は捨てる
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(joined)
-            && let Some(answer) = v["answer"].as_str()
-            && !answer.trim().is_empty()
-        {
-            return Ok(answer.trim().to_string());
+        if let Some(answer) = extract_answer_field(joined) {
+            return Ok(answer);
         }
         return Ok(joined.to_string());
     }
     // 念のためトップレベルの output_text も見る
-    body["output_text"]
-        .as_str()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("xAI response had no content. Body was: {}", raw))
+    if let Some(text) = body["output_text"].as_str() {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            if let Some(answer) = extract_answer_field(trimmed) {
+                return Ok(answer);
+            }
+            return Ok(trimmed.to_string());
+        }
+    }
+    Err(format!("xAI response had no content. Body was: {}", raw))
 }
 
 /// 出力フォーマットのテンプレートを埋める。
@@ -701,6 +778,87 @@ mod tests {
         assert_eq!(
             render_template("{unknown} {source}", "a", "b", "c"),
             "{unknown} a"
+        );
+    }
+
+    fn message_part(text: &str) -> serde_json::Value {
+        serde_json::json!({
+            "type": "message",
+            "content": [{"type": "output_text", "text": text}]
+        })
+    }
+
+    fn structured(answer: &str) -> String {
+        serde_json::json!({
+            "context": "memo",
+            "citation": "https://example.com",
+            "answer": answer
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn test_extract_answer_from_plain_json() {
+        assert_eq!(
+            extract_answer_field(&structured("それは猫")).as_deref(),
+            Some("それは猫")
+        );
+    }
+
+    #[test]
+    fn test_parse_responses_uses_last_json_message_part() {
+        let raw = serde_json::json!({
+            "output": [
+                message_part("web_search の途中メモ"),
+                message_part(&structured("展望台ワールドがおすすめ")),
+            ]
+        })
+        .to_string();
+        assert_eq!(
+            parse_responses_answer(&raw).unwrap(),
+            "展望台ワールドがおすすめ"
+        );
+    }
+
+    #[test]
+    fn test_parse_responses_markdown_fenced_json() {
+        let fenced = format!("```json\n{}\n```", structured("それは猫"));
+        let raw = serde_json::json!({
+            "output": [message_part(&fenced)]
+        })
+        .to_string();
+        assert_eq!(parse_responses_answer(&raw).unwrap(), "それは猫");
+
+        let fenced_plain = format!("```\n{}\n```", structured("犬です"));
+        let raw = serde_json::json!({
+            "output": [message_part(&fenced_plain)]
+        })
+        .to_string();
+        assert_eq!(parse_responses_answer(&raw).unwrap(), "犬です");
+    }
+
+    #[test]
+    fn test_parse_responses_json_with_surrounding_prose() {
+        let text = format!(
+            "調べた結果です。\n{}\n以上です。",
+            structured("夜景がきれい")
+        );
+        let raw = serde_json::json!({
+            "output": [message_part(&text)]
+        })
+        .to_string();
+        assert_eq!(parse_responses_answer(&raw).unwrap(), "夜景がきれい");
+    }
+
+    #[test]
+    fn test_parse_responses_top_level_output_text_json() {
+        let raw = serde_json::json!({
+            "output_text": structured("トップレベルから取る")
+        })
+        .to_string();
+        assert_eq!(
+            parse_responses_answer(&raw).unwrap(),
+            "トップレベルから取る"
         );
     }
 

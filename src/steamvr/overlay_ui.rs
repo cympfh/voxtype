@@ -455,13 +455,8 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
 /// 認識結果カードの中身(見出し, 本文)。加工後の出力があれば並べる
 fn text_sections(snapshot: &OverlaySnapshot) -> Vec<(&'static str, &str)> {
     let mut sections = Vec::new();
-    if snapshot.mode == crate::config::Mode::Photo {
-        let label = if snapshot.photo_label.is_empty() {
-            "—"
-        } else {
-            snapshot.photo_label.as_str()
-        };
-        sections.push(("最新の写真", label));
+    if snapshot.mode == crate::config::Mode::Question && !snapshot.photo_label.is_empty() {
+        sections.push(("写真", snapshot.photo_label.as_str()));
     }
     sections.push(("Transcribed", snapshot.last_transcription.as_str()));
     if !snapshot.last_output.is_empty() && snapshot.last_output != snapshot.last_transcription {
@@ -676,8 +671,8 @@ mod tests {
         setup_style(&ctx);
         let s = snapshot();
         let (_, targets) = frame(&ctx, &s, vec![]);
-        // キー割り当て、A/B/X(Y は未設定)、Start/Stop、QvPen、スイッチ 9 つ
-        assert_eq!(targets.len(), 15);
+        // キー割り当て、A/B/X(Y は未設定)、Start/Stop、QvPen、スイッチ 8 つ
+        assert_eq!(targets.len(), 14);
         for t in &targets {
             let (clicked, _) = frame(&ctx, &s, click(t.rect.center()));
             assert_eq!(clicked, vec![t.action], "{:?} を押したとき", t.action);
@@ -726,7 +721,7 @@ mod tests {
         let (_, targets) = frame(&ctx, &s, vec![]);
         let fields: Vec<OverlayAction> = overlay_fields(&s).iter().map(|f| f.action).collect();
         assert_eq!(targets[0].action, OverlayAction::OpenBindingUi);
-        let switches: Vec<OverlayAction> = targets[6..15].iter().map(|t| t.action).collect();
+        let switches: Vec<OverlayAction> = targets[6..14].iter().map(|t| t.action).collect();
         assert_eq!(switches, fields);
     }
 
@@ -970,7 +965,7 @@ mod tests {
         setup_style(&ctx);
         let s = long_snapshot();
         let (_, targets) = frame(&ctx, &s, vec![]);
-        assert_eq!(targets.len(), 15);
+        assert_eq!(targets.len(), 14);
         for t in &targets {
             let c = t.rect.center();
             let clicked = jittery_click(&ctx, &s, c, &[vec2(4.0, -3.0)], c + vec2(3.0, 3.0), 0.3);
@@ -979,23 +974,44 @@ mod tests {
     }
 
     #[test]
-    fn photo_mode_switch_is_reachable() {
+    fn question_mode_switch_is_reachable_and_photo_mode_is_gone() {
         let ctx = egui::Context::default();
         setup_style(&ctx);
         let mut s = snapshot();
-        s.mode = crate::config::Mode::Photo;
-        s.photo_label = "21:34:12".to_string();
+        s.mode = crate::config::Mode::Question;
         let (_, targets) = frame(&ctx, &s, vec![]);
-        let photo = targets
+        let question = targets
             .iter()
-            .find(|t| t.action == OverlayAction::SetMode(crate::config::Mode::Photo))
-            .expect("写真質問のスイッチ");
-        let (clicked, _) = frame(&ctx, &s, click(photo.rect.center()));
+            .find(|t| t.action == OverlayAction::SetMode(crate::config::Mode::Question))
+            .expect("質問のスイッチ");
+        let (clicked, _) = frame(&ctx, &s, click(question.rect.center()));
         assert_eq!(
             clicked,
-            vec![OverlayAction::SetMode(crate::config::Mode::Photo)]
+            vec![OverlayAction::SetMode(crate::config::Mode::Question)]
         );
+        assert_eq!(overlay_fields(&s).len(), 8);
+        assert!(overlay_fields(&s).iter().all(|f| f.label != "写真質問"));
+    }
+
+    #[test]
+    fn recent_photo_indicator_visible_only_in_question_mode() {
+        let mut s = snapshot();
+        s.mode = crate::config::Mode::Question;
+        s.photo_label = "写真添付あり (21:34:12)".to_string();
         let sections = text_sections(&s);
-        assert_eq!(sections[0], ("最新の写真", "21:34:12"));
+        assert_eq!(sections[0], ("写真", "写真添付あり (21:34:12)"));
+
+        s.photo_label.clear();
+        let sections = text_sections(&s);
+        assert!(sections.iter().all(|(h, _)| *h != "写真"));
+
+        s.mode = crate::config::Mode::Echo;
+        s.photo_label = "写真添付あり (21:34:12)".to_string();
+        let sections = text_sections(&s);
+        assert!(sections.iter().all(|(h, _)| *h != "写真"));
+
+        s.mode = crate::config::Mode::Translate;
+        let sections = text_sections(&s);
+        assert!(sections.iter().all(|(h, _)| *h != "写真"));
     }
 }
