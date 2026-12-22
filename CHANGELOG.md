@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- 加工モードに「写真質問」を追加した。最新の VRChat スクリーンショットを付けて Grok に聞き、質問モードと同じ形式で出力する。「これは何?」「これ翻訳して」のように写真と言わなくても、指示語は添付写真を指す。設定画面で写真フォルダを変えられる。確認用に `voxtype --photo-question "これは何?"` でも同じ処理を試せる
+
 ## [0.12.0] - 2026-11-19
 
 ### Added

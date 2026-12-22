@@ -44,6 +44,8 @@ pub enum Mode {
     Translate,
     /// Grok (QuestionAgent) に質問して回答を出力
     Question,
+    /// 最新の VRChat 写真を付けて Grok に質問する
+    Photo,
 }
 
 /// 翻訳モードで使う Grok のモデル。設定画面には表示名だけを出し、
@@ -165,7 +167,7 @@ pub struct Config {
     /// 質問モードではかけない(質問のプロンプトが音声認識ノイズを前提にしているため)
     #[serde(default)]
     pub proofread_enabled: bool,
-    /// 加工モード(エコー/翻訳/質問)
+    /// 加工モード(エコー/翻訳/質問/写真質問)
     #[serde(default)]
     pub mode: Mode,
     /// 翻訳先言語の候補。先頭が初期選択。設定画面で `/` 区切りで編集する
@@ -198,6 +200,9 @@ pub struct Config {
     /// VR パネル右端の A/B/X/Y ボタン(アバターパラメーター)
     #[serde(default = "crate::avatar_buttons::default_buttons")]
     pub avatar_buttons: [crate::avatar_buttons::AvatarButton; 4],
+    /// VRChat のスクリーンショット置き場。写真質問モードで最新の画像を探す
+    #[serde(default = "default_vrchat_photo_dir")]
+    pub vrchat_photo_dir: String,
 }
 
 fn default_silence_duration_secs() -> f32 {
@@ -254,6 +259,11 @@ fn default_steamvr_overlay_width_m() -> f32 {
     1.92
 }
 
+/// VRChat の既定の写真フォルダ(Windows)
+pub fn default_vrchat_photo_dir() -> String {
+    r"C:\Users\cympf\OneDrive\画像\VRChat".to_string()
+}
+
 /// おかしな値(0、負、巨大)で SteamVR に渡さないように丸める
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn clamp_overlay_width_m(w: f32) -> f32 {
@@ -287,6 +297,7 @@ impl Default for Config {
             steamvr_overlay_width_m: default_steamvr_overlay_width_m(),
             shortcut_key: default_shortcut_key(),
             avatar_buttons: crate::avatar_buttons::default_buttons(),
+            vrchat_photo_dir: default_vrchat_photo_dir(),
         }
     }
 }
@@ -479,6 +490,37 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&Mode::Question).unwrap(),
             "\"question\""
+        );
+        assert_eq!(serde_json::to_string(&Mode::Photo).unwrap(), "\"photo\"");
+        let photo: Mode = serde_json::from_str("\"photo\"").unwrap();
+        assert_eq!(photo, Mode::Photo);
+    }
+
+    #[test]
+    fn test_vrchat_photo_dir_default_and_missing_field() {
+        assert_eq!(
+            Config::default().vrchat_photo_dir,
+            r"C:\Users\cympf\OneDrive\画像\VRChat"
+        );
+        let config: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            config.vrchat_photo_dir,
+            r"C:\Users\cympf\OneDrive\画像\VRChat"
+        );
+        let config: Config =
+            serde_json::from_str(r#"{"mode":"photo","vrchat_photo_dir":"D:\\shots"}"#).unwrap();
+        assert_eq!(config.mode, Mode::Photo);
+        assert_eq!(config.vrchat_photo_dir, r"D:\shots");
+    }
+
+    #[test]
+    fn test_old_config_without_photo_fields_still_loads() {
+        let json = r#"{"mode":"question","question_format":"> {source}\nAI> {answer}"}"#;
+        let config = Config::migrate_and_parse(json).unwrap();
+        assert_eq!(config.mode, Mode::Question);
+        assert_eq!(
+            config.vrchat_photo_dir,
+            r"C:\Users\cympf\OneDrive\画像\VRChat"
         );
     }
 

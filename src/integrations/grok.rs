@@ -80,6 +80,55 @@ web_search, x_search を使って、ユーザーの質問に答えることが�
 - answer: ユーザーへの最終回答文だけ。URL・出典表記・前置きを含めない
 </instruction>";
 
+/// 写真質問。最新の VRChat スクショが必ず添付される前提。
+/// 「これ」「この〜」は添付写真を指す
+const PHOTO_QUESTION_PROMPT: &str = "\
+<role>
+あなたはユーザーのパーソナルアシスタントとして、VRChat 内の写真について答えます。
+</role>
+
+<話し方>
+言語：日本語
+発言から無駄を消せ。削除対象：
+
+- 敬語・丁寧語（です/ます/ございます → 体言止め・用言止め）
+- クッション言葉（えーと/まあ/ちなみに/一応/基本的に）
+- ぼかし（〜かもしれません/〜と思われます/おそらく）
+- 冗長助詞（〜することができる → 〜できる）
+- 冗長接続（〜ということになりますので → だから）
+- 自明な助詞（が/の/を/に/で/は/と/も） - 意味通じるなら省略
+- 情報水増し - 聞かれたことだけ答える
+
+ユーザーが他の言語への翻訳を頼んだときだけ、その言語で答える。
+</話し方>
+
+<environment>
+あなたとユーザーは VRChat の中にいます。
+ユーザーは VRChat の中から speech-to-text であなたに話しかけています。
+音声認識の誤りがあるかもしれませんが、ユーザーの発言はあたかも音声であるかのように理解し、ユーザーの意図を汲み取る必要があります。
+最新の VRChat スクリーンショットが必ず1枚添付されています。ユーザーが「写真」と言わなくても、写真質問モードでは常にこの画像を見て答えてください。
+「これ」「この〜」「それ」「あれ」などの指示語は、添付された VRChat の写真を指します。
+
+あなたからユーザーへの最終的な返答は、テキストチャットで行います。
+100文字から140文字程度の短文で返答してください。
+</environment>
+
+<instruction>
+添付写真を見て、ユーザーの質問に答えることが求められています。
+想定される依頼の例:
+- 「これは何?」→ 写真に写っているもの・ワールド・オブジェクトを説明する
+- 「これ翻訳して」→ 写真内の文字や手書きを読んで訳す
+- 「このQRコードなんて書いてる?」→ QR の内容を説明する。ローカルで解読済みの内容が付いていればそれを優先する
+- 「このアバターは誰?」→ 見た目から分かる範囲で答え、必要なら web_search / x_search を使う
+
+web_search, x_search, code_execution を使ってよい。写真だけで足りる質問は検索しなくてよい。
+
+出力は構造化フォーマットに従うこと:
+- context: 回答の根拠・補足など、ユーザーに見せないメモ
+- citation: 参考にした URL の一覧
+- answer: ユーザーへの最終回答文だけ。URL・出典表記・前置きを含めない
+</instruction>";
+
 #[derive(Serialize)]
 struct ChatMessage<'a> {
     role: &'a str,
@@ -143,6 +192,63 @@ struct ResponsesRequest<'a> {
     input: Vec<ChatMessage<'a>>,
     tools: Vec<BuiltinTool<'a>>,
     text: TextFormat<'a>,
+}
+
+/// 写真質問の Responses API リクエスト。user.content が画像付きの配列になる
+#[derive(Serialize)]
+struct PhotoResponsesRequest {
+    model: String,
+    reasoning: ReasoningOwned,
+    input: Vec<PhotoInputItem>,
+    tools: Vec<BuiltinToolOwned>,
+    text: TextFormatOwned,
+}
+
+#[derive(Serialize)]
+struct ReasoningOwned {
+    effort: String,
+}
+
+#[derive(Serialize)]
+struct BuiltinToolOwned {
+    #[serde(rename = "type")]
+    tool_type: String,
+}
+
+#[derive(Serialize)]
+struct JsonSchemaFormatOwned {
+    #[serde(rename = "type")]
+    format_type: String,
+    name: String,
+    strict: bool,
+    schema: serde_json::Value,
+}
+
+#[derive(Serialize)]
+struct TextFormatOwned {
+    format: JsonSchemaFormatOwned,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum PhotoInputItem {
+    Text { role: String, content: String },
+    Multimodal(PhotoUserMessage),
+}
+
+#[derive(Serialize)]
+struct PhotoUserMessage {
+    role: String,
+    content: Vec<PhotoContentPart>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type")]
+enum PhotoContentPart {
+    #[serde(rename = "input_text")]
+    Text { text: String },
+    #[serde(rename = "input_image")]
+    Image { image_url: String, detail: String },
 }
 
 pub struct GrokClient {
@@ -223,6 +329,26 @@ impl GrokClient {
             },
         };
 
+        self.post_responses(&request)
+    }
+
+    /// 写真質問: 最新スクショの data URL と、あればローカル QR 解読結果を付けて
+    /// Responses API に聞く。モデル・エンドポイントは質問モードと同じ
+    pub fn ask_with_photo(
+        &self,
+        question: &str,
+        data_url: &str,
+        qr_codes: &[String],
+    ) -> Result<String, String> {
+        let now =
+            chrono::Utc::now().with_timezone(&chrono::FixedOffset::east_opt(9 * 3600).unwrap());
+        let now_message = format!("現在の日時（JST）: {}", now.format("%Y-%m-%d %H:%M:%S"));
+        let request = photo_question_request(question, data_url, qr_codes, &now_message);
+        self.post_responses(&request)
+            .map_err(|e| format!("写真質問に失敗: {}", e))
+    }
+
+    fn post_responses<T: Serialize>(&self, request: &T) -> Result<String, String> {
         // 検索が走ると時間がかかるので長めに待つ
         let client = reqwest::blocking::Client::builder()
             .timeout(std::time::Duration::from_secs(180))
@@ -232,51 +358,13 @@ impl GrokClient {
         let raw = client
             .post(XAI_RESPONSES_URL)
             .bearer_auth(&self.api_key)
-            .json(&request)
+            .json(request)
             .send()
             .map_err(|e| format!("Failed to send to xAI: {}", e))?
             .text()
             .map_err(|e| format!("Failed to read xAI response: {}", e))?;
 
-        let body: serde_json::Value = serde_json::from_str(&raw)
-            .map_err(|e| format!("Failed to parse xAI response: {}. Body was: {}", e, raw))?;
-
-        // output[] から message アイテムの output_text を集める
-        let mut texts: Vec<&str> = Vec::new();
-        if let Some(items) = body["output"].as_array() {
-            for item in items {
-                if item["type"].as_str() != Some("message") {
-                    continue;
-                }
-                if let Some(parts) = item["content"].as_array() {
-                    for part in parts {
-                        if part["type"].as_str() == Some("output_text")
-                            && let Some(t) = part["text"].as_str()
-                        {
-                            texts.push(t);
-                        }
-                    }
-                }
-            }
-        }
-        let joined = texts.join("\n");
-        let joined = joined.trim();
-        if !joined.is_empty() {
-            // 構造化出力の JSON から answer だけ取り出す。context/citation は捨てる
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(joined)
-                && let Some(answer) = v["answer"].as_str()
-                && !answer.trim().is_empty()
-            {
-                return Ok(answer.trim().to_string());
-            }
-            return Ok(joined.to_string());
-        }
-        // 念のためトップレベルの output_text も見る
-        body["output_text"]
-            .as_str()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| format!("xAI response had no content. Body was: {}", raw))
+        parse_responses_answer(&raw)
     }
 
     fn chat(&self, request: ChatRequest<'_>) -> Result<String, String> {
@@ -336,6 +424,128 @@ fn chat_request<'a>(
 /// 翻訳のリクエスト。モデル ID と reasoning_effort は TranslateModel から決める
 fn translate_request<'a>(model: TranslateModel, prompt: &'a str, text: &'a str) -> ChatRequest<'a> {
     chat_request(model.model_id(), model.reasoning_effort(), prompt, text)
+}
+
+/// 質問文に、ローカルで読めた QR の内容を添える
+pub fn photo_user_text(question: &str, qr_codes: &[String]) -> String {
+    if qr_codes.is_empty() {
+        return question.to_string();
+    }
+    let mut text = question.to_string();
+    text.push_str("\n\n[ローカルで検出されたQRコード内容]\n");
+    for code in qr_codes {
+        text.push_str("- ");
+        text.push_str(code);
+        text.push('\n');
+    }
+    text.trim_end().to_string()
+}
+
+fn question_tools_owned() -> Vec<BuiltinToolOwned> {
+    vec![
+        BuiltinToolOwned {
+            tool_type: "web_search".to_string(),
+        },
+        BuiltinToolOwned {
+            tool_type: "x_search".to_string(),
+        },
+        BuiltinToolOwned {
+            tool_type: "code_execution".to_string(),
+        },
+    ]
+}
+
+fn question_text_format_owned() -> TextFormatOwned {
+    TextFormatOwned {
+        format: JsonSchemaFormatOwned {
+            format_type: "json_schema".to_string(),
+            name: "question_answer".to_string(),
+            strict: true,
+            schema: question_schema(),
+        },
+    }
+}
+
+/// 写真質問の Responses API ペイロード。テストから中身を固定する
+pub fn photo_question_request(
+    question: &str,
+    data_url: &str,
+    qr_codes: &[String],
+    now_message: &str,
+) -> serde_json::Value {
+    let request = PhotoResponsesRequest {
+        model: MODEL.to_string(),
+        reasoning: ReasoningOwned {
+            effort: REASONING_EFFORT.to_string(),
+        },
+        input: vec![
+            PhotoInputItem::Text {
+                role: "system".to_string(),
+                content: PHOTO_QUESTION_PROMPT.to_string(),
+            },
+            PhotoInputItem::Text {
+                role: "system".to_string(),
+                content: now_message.to_string(),
+            },
+            PhotoInputItem::Multimodal(PhotoUserMessage {
+                role: "user".to_string(),
+                content: vec![
+                    PhotoContentPart::Text {
+                        text: photo_user_text(question, qr_codes),
+                    },
+                    PhotoContentPart::Image {
+                        image_url: data_url.to_string(),
+                        detail: "high".to_string(),
+                    },
+                ],
+            }),
+        ],
+        tools: question_tools_owned(),
+        text: question_text_format_owned(),
+    };
+    serde_json::to_value(&request).expect("photo question request")
+}
+
+fn parse_responses_answer(raw: &str) -> Result<String, String> {
+    let body: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|e| format!("Failed to parse xAI response: {}. Body was: {}", e, raw))?;
+
+    // output[] から message アイテムの output_text を集める
+    let mut texts: Vec<&str> = Vec::new();
+    if let Some(items) = body["output"].as_array() {
+        for item in items {
+            if item["type"].as_str() != Some("message") {
+                continue;
+            }
+            if let Some(parts) = item["content"].as_array() {
+                for part in parts {
+                    if part["type"].as_str() == Some("output_text")
+                        && let Some(t) = part["text"].as_str()
+                    {
+                        texts.push(t);
+                    }
+                }
+            }
+        }
+    }
+    let joined = texts.join("\n");
+    let joined = joined.trim();
+    if !joined.is_empty() {
+        // 構造化出力の JSON から answer だけ取り出す。context/citation は捨てる
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(joined)
+            && let Some(answer) = v["answer"].as_str()
+            && !answer.trim().is_empty()
+        {
+            return Ok(answer.trim().to_string());
+        }
+        return Ok(joined.to_string());
+    }
+    // 念のためトップレベルの output_text も見る
+    body["output_text"]
+        .as_str()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("xAI response had no content. Body was: {}", raw))
 }
 
 /// 出力フォーマットのテンプレートを埋める。
@@ -492,5 +702,64 @@ mod tests {
             render_template("{unknown} {source}", "a", "b", "c"),
             "{unknown} a"
         );
+    }
+
+    #[test]
+    fn test_photo_question_prompt_treats_demonstratives_as_the_photo() {
+        assert!(PHOTO_QUESTION_PROMPT.contains("これ"));
+        assert!(PHOTO_QUESTION_PROMPT.contains("この〜"));
+        assert!(PHOTO_QUESTION_PROMPT.contains("写真"));
+        assert!(PHOTO_QUESTION_PROMPT.contains("これは何?"));
+        assert!(PHOTO_QUESTION_PROMPT.contains("これ翻訳して"));
+        assert!(PHOTO_QUESTION_PROMPT.contains("このQRコードなんて書いてる?"));
+        assert!(PHOTO_QUESTION_PROMPT.contains("このアバターは誰?"));
+        assert!(PHOTO_QUESTION_PROMPT.contains("日本語"));
+        assert!(!PHOTO_QUESTION_PROMPT.contains("conversation_history"));
+    }
+
+    #[test]
+    fn test_photo_user_text_injects_qr_hint_in_order() {
+        assert_eq!(photo_user_text("これは何?", &[]), "これは何?");
+        let text = photo_user_text(
+            "このQRコードなんて書いてる?",
+            &["https://a.example".into(), "second".into()],
+        );
+        assert!(text.starts_with("このQRコードなんて書いてる?"));
+        assert!(text.contains("[ローカルで検出されたQRコード内容]"));
+        let first = text.find("- https://a.example").unwrap();
+        let second = text.find("- second").unwrap();
+        assert!(first < second);
+    }
+
+    #[test]
+    fn test_photo_question_request_payload() {
+        let json = photo_question_request(
+            "これは何?",
+            "data:image/jpeg;base64,abc",
+            &["QR-PAYLOAD".into()],
+            "現在の日時（JST）: 2026-12-22 12:00:00",
+        );
+        assert_eq!(json["model"], "grok-4.7");
+        assert_eq!(json["reasoning"]["effort"], "low");
+        let tools: Vec<&str> = json["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(tools, vec!["web_search", "x_search", "code_execution"]);
+
+        let user = &json["input"][2];
+        assert_eq!(user["role"], "user");
+        let parts = user["content"].as_array().unwrap();
+        assert_eq!(parts[0]["type"], "input_text");
+        let text = parts[0]["text"].as_str().unwrap();
+        assert!(text.contains("これは何?"));
+        assert!(text.contains("[ローカルで検出されたQRコード内容]"));
+        assert!(text.contains("- QR-PAYLOAD"));
+        assert_eq!(parts[1]["type"], "input_image");
+        assert_eq!(parts[1]["image_url"], "data:image/jpeg;base64,abc");
+        assert_eq!(parts[1]["detail"], "high");
+        assert_eq!(json["text"]["format"]["name"], "question_answer");
     }
 }
