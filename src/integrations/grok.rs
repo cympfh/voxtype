@@ -17,8 +17,10 @@ const XAI_CHAT_URL: &str = "https://api.x.ai/v1/chat/completions";
 const XAI_RESPONSES_URL: &str = "https://api.x.ai/v1/responses";
 /// 校正・質問のモデル。翻訳のモデルは設定 (TranslateModel) で選ぶ
 const MODEL: &str = "grok-4.7";
-/// grok-4.7 は reasoning を無効化できないので最小の low を指定する
+/// grok-4.7 は reasoning を無効化できないので最小の low を指定する(校正)
 const REASONING_EFFORT: &str = "low";
+/// 質問モードの Responses API。reasoning を付けるとストリームで推論サマリが出る
+const QUESTION_REASONING_EFFORT: &str = "medium";
 
 /// 校正: フィラー除去と言い間違いの修正だけ。内容・言語は変えない
 const PROOFREAD_PROMPT: &str = "\
@@ -303,47 +305,7 @@ impl GrokClient {
         let now =
             chrono::Utc::now().with_timezone(&chrono::FixedOffset::east_opt(9 * 3600).unwrap());
         let now_message = format!("現在の日時（JST）: {}", now.format("%Y-%m-%d %H:%M:%S"));
-        let request = ResponsesRequest {
-            model: MODEL,
-            reasoning: Reasoning {
-                effort: REASONING_EFFORT,
-            },
-            input: vec![
-                ChatMessage {
-                    role: "system",
-                    content: QUESTION_PROMPT,
-                },
-                ChatMessage {
-                    role: "system",
-                    content: &now_message,
-                },
-                ChatMessage {
-                    role: "user",
-                    content: text,
-                },
-            ],
-            tools: vec![
-                BuiltinTool {
-                    tool_type: "web_search",
-                },
-                BuiltinTool {
-                    tool_type: "x_search",
-                },
-                BuiltinTool {
-                    tool_type: "code_execution",
-                },
-            ],
-            text: TextFormat {
-                format: JsonSchemaFormat {
-                    format_type: "json_schema",
-                    name: "question_answer",
-                    strict: true,
-                    schema: question_schema(),
-                },
-            },
-            stream: true,
-        };
-
+        let request = question_request(text, &now_message);
         self.post_responses_stream(&request, on_progress)
     }
 
@@ -498,6 +460,51 @@ fn translate_request<'a>(model: TranslateModel, prompt: &'a str, text: &'a str) 
     chat_request(model.model_id(), model.reasoning_effort(), prompt, text)
 }
 
+/// テキストのみの質問 Responses API ペイロード。テストから中身を固定する
+pub fn question_request(text: &str, now_message: &str) -> serde_json::Value {
+    let request = ResponsesRequest {
+        model: MODEL,
+        reasoning: Reasoning {
+            effort: QUESTION_REASONING_EFFORT,
+        },
+        input: vec![
+            ChatMessage {
+                role: "system",
+                content: QUESTION_PROMPT,
+            },
+            ChatMessage {
+                role: "system",
+                content: now_message,
+            },
+            ChatMessage {
+                role: "user",
+                content: text,
+            },
+        ],
+        tools: vec![
+            BuiltinTool {
+                tool_type: "web_search",
+            },
+            BuiltinTool {
+                tool_type: "x_search",
+            },
+            BuiltinTool {
+                tool_type: "code_execution",
+            },
+        ],
+        text: TextFormat {
+            format: JsonSchemaFormat {
+                format_type: "json_schema",
+                name: "question_answer",
+                strict: true,
+                schema: question_schema(),
+            },
+        },
+        stream: true,
+    };
+    serde_json::to_value(&request).expect("question request")
+}
+
 /// 質問文に、ローカルで読めた QR の内容を添える
 pub fn photo_user_text(question: &str, qr_codes: &[String]) -> String {
     if qr_codes.is_empty() {
@@ -548,7 +555,7 @@ pub fn photo_question_request(
     let request = PhotoResponsesRequest {
         model: MODEL.to_string(),
         reasoning: ReasoningOwned {
-            effort: REASONING_EFFORT.to_string(),
+            effort: QUESTION_REASONING_EFFORT.to_string(),
         },
         input: vec![
             PhotoInputItem::Text {
@@ -816,7 +823,7 @@ mod tests {
         let request = ResponsesRequest {
             model: MODEL,
             reasoning: Reasoning {
-                effort: REASONING_EFFORT,
+                effort: QUESTION_REASONING_EFFORT,
             },
             input: vec![ChatMessage {
                 role: "user",
@@ -841,7 +848,7 @@ mod tests {
             stream: true,
         };
         let json = serde_json::to_string(&request).unwrap();
-        assert!(json.contains("\"reasoning\":{\"effort\":\"low\"}"));
+        assert!(json.contains("\"reasoning\":{\"effort\":\"medium\"}"));
         assert!(json.contains("\"type\":\"web_search\""));
         assert!(json.contains("\"type\":\"x_search\""));
         assert!(json.contains("\"stream\":true"));
@@ -983,6 +990,24 @@ mod tests {
     }
 
     #[test]
+    fn test_question_request_payload_uses_medium_effort() {
+        let json = question_request("今日の天気は?", "現在の日時（JST）: 2026-12-22 12:00:00");
+        assert_eq!(json["model"], "grok-4.7");
+        assert_eq!(json["reasoning"]["effort"], "medium");
+        assert_eq!(json["stream"], true);
+        let tools: Vec<&str> = json["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(tools, vec!["web_search", "x_search", "code_execution"]);
+        assert_eq!(json["input"][2]["role"], "user");
+        assert_eq!(json["input"][2]["content"], "今日の天気は?");
+        assert_eq!(json["text"]["format"]["name"], "question_answer");
+    }
+
+    #[test]
     fn test_photo_question_request_payload() {
         let json = photo_question_request(
             "これは何?",
@@ -991,7 +1016,7 @@ mod tests {
             "現在の日時（JST）: 2026-12-22 12:00:00",
         );
         assert_eq!(json["model"], "grok-4.7");
-        assert_eq!(json["reasoning"]["effort"], "low");
+        assert_eq!(json["reasoning"]["effort"], "medium");
         let tools: Vec<&str> = json["tools"]
             .as_array()
             .unwrap()

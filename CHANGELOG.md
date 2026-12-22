@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - 「写真質問」モードをやめ、質問モードに統合した。質問したとき、`vrchat_photo_dir` の最新写真が `vrchat_photo_recent_secs` 秒以内(既定 20、0 で無効)なら自動で添付する。古い設定の `"mode": "photo"` は質問として読む。最近の写真があるときだけ「写真添付あり (時刻)」を出す。確認用の `voxtype --photo-question` は秒数制限なしで最新写真を使う
+- 質問モード(テキストのみ / 最近の写真添付)の Responses API の `reasoning.effort` を `medium` にした。校正は今までどおり `low`
 
 ### Fixed
 
