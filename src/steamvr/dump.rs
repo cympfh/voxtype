@@ -26,6 +26,7 @@ fn samples() -> Vec<(&'static str, OverlaySnapshot)> {
             configured: i < 3,
             on: i == 0,
         }),
+        photo_label: String::new(),
     };
     let recording = OverlaySnapshot {
         is_recording: true,

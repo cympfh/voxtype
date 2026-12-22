@@ -19,6 +19,12 @@ enigo = "0.6.1"
 global-hotkey = "0.6"
 rosc = "0.10"
 chrono = "0.4.45"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+base64 = "0.22"
+rqrr = "0.10"
+
+[dev-dependencies]
+qrcode = { version = "0.14", default-features = false, features = ["image"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

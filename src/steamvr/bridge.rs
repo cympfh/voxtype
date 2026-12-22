@@ -13,7 +13,7 @@ pub struct OverlaySnapshot {
     pub vrchat_enabled: bool,
     /// 校正(Grok)の ON/OFF
     pub proofread_enabled: bool,
-    /// 加工モード(エコー/翻訳/質問)
+    /// 加工モード(エコー/翻訳/質問/写真質問)
     pub mode: Mode,
     pub is_recording: bool,
     pub last_transcription: String,
@@ -21,6 +21,8 @@ pub struct OverlaySnapshot {
     pub last_output: String,
     /// 右端の A/B/X/Y ボタン
     pub avatar_buttons: [AvatarButtonView; 4],
+    /// 写真質問モードのとき、最新スクショの時刻ラベル(例: 21:34:12)。それ以外は空
+    pub photo_label: String,
 }
 
 /// VR に出す A/B/X/Y ボタン1つ分。押せない(未設定)ボタンは薄く出す
@@ -62,6 +64,7 @@ impl OverlaySnapshot {
                     on: avatar_states.0[i],
                 }
             }),
+            photo_label: String::new(),
         }
     }
 }
@@ -128,6 +131,12 @@ pub fn overlay_fields(snapshot: &OverlaySnapshot) -> Vec<OverlayField> {
             indent: false,
             action: OverlayAction::SetMode(Mode::Question),
         },
+        OverlayField {
+            label: "写真質問",
+            enabled: snapshot.mode == Mode::Photo,
+            indent: false,
+            action: OverlayAction::SetMode(Mode::Photo),
+        },
     ]
 }
 
@@ -146,7 +155,7 @@ pub enum OverlayAction {
     ToggleVrchat,
     /// 校正(Grok)の ON/OFF
     ToggleProofread,
-    /// 加工モードを切り替える(エコー/翻訳/質問)
+    /// 加工モードを切り替える(エコー/翻訳/質問/写真質問)
     SetMode(Mode),
     CallQvPen,
     ToggleRecording,
@@ -285,6 +294,7 @@ mod tests {
             last_transcription: String::new(),
             last_output: String::new(),
             avatar_buttons: Default::default(),
+            photo_label: String::new(),
         }
     }
 
@@ -341,6 +351,7 @@ mod tests {
             ("エコー", false, OverlayAction::SetMode(Mode::Echo)),
             ("翻訳", false, OverlayAction::SetMode(Mode::Translate)),
             ("質問 (AI)", false, OverlayAction::SetMode(Mode::Question)),
+            ("写真質問", false, OverlayAction::SetMode(Mode::Photo)),
         ];
         assert_eq!(fields.len(), expected.len());
         for (field, (label, indent, action)) in fields.iter().zip(expected.iter()) {
@@ -360,7 +371,7 @@ mod tests {
             (|s| s.proofread_enabled = true, 4),
         ];
 
-        // モードの3行(5〜7)は別テスト(test_overlay_fields_mode_is_radio)で確かめる
+        // モードの4行(5〜8)は別テスト(test_overlay_fields_mode_is_radio)で確かめる
         for (set_flag, expected_index) in setters {
             let mut snapshot = all_false_snapshot();
             set_flag(&mut snapshot);
@@ -379,8 +390,13 @@ mod tests {
 
     #[test]
     fn test_overlay_fields_mode_is_radio() {
-        // モードの3行は今のモードだけが ON になる
-        for (mode, on_index) in [(Mode::Echo, 5), (Mode::Translate, 6), (Mode::Question, 7)] {
+        // モードの4行は今のモードだけが ON になる
+        for (mode, on_index) in [
+            (Mode::Echo, 5),
+            (Mode::Translate, 6),
+            (Mode::Question, 7),
+            (Mode::Photo, 8),
+        ] {
             let mut snapshot = all_false_snapshot();
             snapshot.mode = mode;
             let fields = overlay_fields(&snapshot);

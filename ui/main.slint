@@ -64,13 +64,13 @@ component LevelBar inherits Rectangle {
     }
 }
 
-// モード切り替えの3連ボタン
+// モード切り替えの4連ボタン
 component ModeSegment inherits HorizontalLayout {
-    in-out property <int> mode: 0; // 0=エコー 1=翻訳 2=質問
+    in-out property <int> mode: 0; // 0=エコー 1=翻訳 2=質問 3=写真質問
     callback mode-changed(int);
 
     spacing: 0px;
-    for label[i] in ["エコー", "翻訳", "質問 (AI)"]: Button {
+    for label[i] in ["エコー", "翻訳", "質問 (AI)", "写真質問"]: Button {
         text: label;
         // checkable だとボタン自身が checked を持って複数選択状態になるので、
         // 選択中は primary の色で表すだけにする
@@ -190,11 +190,11 @@ export component AvatarWindow inherits Window {
 export component MainWindow inherits Window {
     title: "voxtype";
     icon: @image-url("../assets/voxtype.png");
-    min-width: 400px;
+    min-width: 480px;
     min-height: 700px;
     // 初期サイズ。全部の要素(最下部の「QvPen を呼ぶ」まで)が見切れない高さにする
-    preferred-width: 440px;
-    preferred-height: 820px;
+    preferred-width: 520px;
+    preferred-height: 840px;
 
     // --- 表示用(Rust から書き込む) ---
     in property <string> status-text: "";
@@ -216,6 +216,8 @@ export component MainWindow inherits Window {
     in-out property <bool> vrchat-enabled: false;
     in-out property <bool> proofread-enabled: false;
     in-out property <int> mode: 0;
+    // 写真質問モードのとき、最新スクショの時刻(例: 21:34:12)
+    in property <string> photo-label: "";
     // 翻訳先言語の候補(設定ページで編集)と現在の選択
     in property <[string]> lang-list: [];
     in-out property <string> lang-selected: "";
@@ -238,6 +240,8 @@ export component MainWindow inherits Window {
     in-out property <int> translate-model-index: 0;
     // 録音開始/停止のグローバルショートカットキー(空で無効)
     in-out property <string> shortcut-key: "";
+    // VRChat スクリーンショットのフォルダ(写真質問モード)
+    in-out property <string> vrchat-photo-dir: "";
     // 自動キャリブレーション
     in-out property <bool> calib-active: false;
     in-out property <string> calib-guide: "";
@@ -389,6 +393,11 @@ export component MainWindow inherits Window {
                         selected(v) => { root.set-lang-selected(v); }
                     }
                 }
+                if mode == 3: Text {
+                    text: photo-label == "" ? "最新の写真: —" : "最新の写真: " + photo-label;
+                    font-size: 12px;
+                    color: #aaaaaa;
+                }
             }
         }
 
@@ -461,6 +470,12 @@ export component MainWindow inherits Window {
                 LineEdit {
                     text <=> root.shortcut-key;
                     placeholder-text: "例: F9, Ctrl+Shift+R";
+                }
+
+                Text { text: "VRChat の写真フォルダ (写真質問モード):"; }
+                LineEdit {
+                    text <=> root.vrchat-photo-dir;
+                    placeholder-text: "C:\\Users\\...\\VRChat";
                 }
 
                 Text { text: "翻訳先言語の候補 (/ 区切り、先頭が初期選択):"; }
