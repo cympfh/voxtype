@@ -27,6 +27,7 @@ fn samples() -> Vec<(&'static str, OverlaySnapshot)> {
             on: i == 0,
         }),
         photo_label: String::new(),
+        question_reasoning_effort: crate::config::QuestionReasoningEffort::Medium,
     };
     let recording = OverlaySnapshot {
         is_recording: true,

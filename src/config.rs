@@ -48,6 +48,83 @@ pub enum Mode {
     Question,
 }
 
+/// 質問モードの Responses API `reasoning.effort`。low / medium / high
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QuestionReasoningEffort {
+    Low,
+    #[default]
+    Medium,
+    High,
+}
+
+impl QuestionReasoningEffort {
+    pub const ALL: [QuestionReasoningEffort; 3] = [
+        QuestionReasoningEffort::Low,
+        QuestionReasoningEffort::Medium,
+        QuestionReasoningEffort::High,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            QuestionReasoningEffort::Low => "low",
+            QuestionReasoningEffort::Medium => "medium",
+            QuestionReasoningEffort::High => "high",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "low" => Some(QuestionReasoningEffort::Low),
+            "medium" => Some(QuestionReasoningEffort::Medium),
+            "high" => Some(QuestionReasoningEffort::High),
+            _ => None,
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|v| *v == self).unwrap_or(1)
+    }
+
+    pub fn from_index(i: i32) -> Self {
+        usize::try_from(i)
+            .ok()
+            .and_then(|i| Self::ALL.get(i).copied())
+            .unwrap_or_default()
+    }
+
+    /// low → medium → high → low
+    pub fn cycle(self) -> Self {
+        match self {
+            QuestionReasoningEffort::Low => QuestionReasoningEffort::Medium,
+            QuestionReasoningEffort::Medium => QuestionReasoningEffort::High,
+            QuestionReasoningEffort::High => QuestionReasoningEffort::Low,
+        }
+    }
+}
+
+impl Serialize for QuestionReasoningEffort {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+/// 知らない値は既定の medium にしてログに残す。設定全体の読み込みは失敗させない
+impl<'de> Deserialize<'de> for QuestionReasoningEffort {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let parsed = value.as_str().and_then(QuestionReasoningEffort::from_name);
+        Ok(parsed.unwrap_or_else(|| {
+            let fallback = QuestionReasoningEffort::default();
+            crate::log!(
+                "[App] question_reasoning_effort {} は知らない値なので {} を使う",
+                value,
+                fallback.as_str()
+            );
+            fallback
+        }))
+    }
+}
+
 /// 翻訳モードで使う Grok のモデル。設定画面には表示名だけを出し、
 /// reasoning の強さはここで決める(issue #20)。質問モードと校正は対象外
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -206,6 +283,9 @@ pub struct Config {
     /// 質問モードで写真を自動添付する有効時間(秒)。0 で無効
     #[serde(default = "default_vrchat_photo_recent_secs")]
     pub vrchat_photo_recent_secs: u64,
+    /// 質問モードの Responses API `reasoning.effort`。無ければ medium
+    #[serde(default)]
+    pub question_reasoning_effort: QuestionReasoningEffort,
 }
 
 fn default_silence_duration_secs() -> f32 {
@@ -318,6 +398,7 @@ impl Default for Config {
             avatar_buttons: crate::avatar_buttons::default_buttons(),
             vrchat_photo_dir: default_vrchat_photo_dir(),
             vrchat_photo_recent_secs: default_vrchat_photo_recent_secs(),
+            question_reasoning_effort: QuestionReasoningEffort::default(),
         }
     }
 }
@@ -481,6 +562,10 @@ mod tests {
         assert!(!config.vrchat_enabled);
         assert!(!config.proofread_enabled);
         assert_eq!(config.mode, Mode::Echo);
+        assert_eq!(
+            config.question_reasoning_effort,
+            QuestionReasoningEffort::Medium
+        );
     }
 
     #[test]
@@ -814,5 +899,77 @@ mod tests {
             // ほかの設定は読めている
             assert_eq!(config.mode, Mode::Translate);
         }
+    }
+
+    #[test]
+    fn test_question_reasoning_effort_default_and_roundtrip() {
+        assert_eq!(
+            Config::default().question_reasoning_effort,
+            QuestionReasoningEffort::Medium
+        );
+        let missing = Config::migrate_and_parse(r#"{"mode":"question"}"#).unwrap();
+        assert_eq!(
+            missing.question_reasoning_effort,
+            QuestionReasoningEffort::Medium
+        );
+        for effort in QuestionReasoningEffort::ALL {
+            let config = Config {
+                question_reasoning_effort: effort,
+                ..Default::default()
+            };
+            let json = serde_json::to_string(&config).unwrap();
+            assert!(json.contains(&format!(
+                "\"question_reasoning_effort\":\"{}\"",
+                effort.as_str()
+            )));
+            let restored: Config = serde_json::from_str(&json).unwrap();
+            assert_eq!(restored.question_reasoning_effort, effort);
+        }
+    }
+
+    #[test]
+    fn test_question_reasoning_effort_unknown_falls_back_to_medium() {
+        for raw in [
+            r#"{"question_reasoning_effort":"ultra","mode":"question"}"#,
+            r#"{"question_reasoning_effort":"none","mode":"question"}"#,
+            r#"{"question_reasoning_effort":3,"mode":"question"}"#,
+            r#"{"question_reasoning_effort":null,"mode":"question"}"#,
+        ] {
+            let config = Config::migrate_and_parse(raw).unwrap();
+            assert_eq!(
+                config.question_reasoning_effort,
+                QuestionReasoningEffort::Medium,
+                "{}",
+                raw
+            );
+            assert_eq!(config.mode, Mode::Question);
+        }
+        let high = Config::migrate_and_parse(r#"{"question_reasoning_effort":"HIGH"}"#).unwrap();
+        assert_eq!(
+            high.question_reasoning_effort,
+            QuestionReasoningEffort::High
+        );
+    }
+
+    #[test]
+    fn test_question_reasoning_effort_cycle() {
+        assert_eq!(
+            QuestionReasoningEffort::Low.cycle(),
+            QuestionReasoningEffort::Medium
+        );
+        assert_eq!(
+            QuestionReasoningEffort::Medium.cycle(),
+            QuestionReasoningEffort::High
+        );
+        assert_eq!(
+            QuestionReasoningEffort::High.cycle(),
+            QuestionReasoningEffort::Low
+        );
+        assert_eq!(QuestionReasoningEffort::from_index(0).as_str(), "low");
+        assert_eq!(QuestionReasoningEffort::from_index(2).as_str(), "high");
+        assert_eq!(
+            QuestionReasoningEffort::from_index(9),
+            QuestionReasoningEffort::Medium
+        );
     }
 }

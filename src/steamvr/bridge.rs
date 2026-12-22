@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 
-use crate::config::{Config, Mode};
+use crate::config::{Config, Mode, QuestionReasoningEffort};
 
 /// デスクトップ GUI 側の Config から VR オーバーレイ描画スレッドへ送るスナップショット。
 #[derive(Debug, Clone, PartialEq)]
@@ -23,6 +23,8 @@ pub struct OverlaySnapshot {
     pub avatar_buttons: [AvatarButtonView; 4],
     /// 質問モードで最近の写真があるときの表示(例: 写真添付あり (21:34:12))。それ以外は空
     pub photo_label: String,
+    /// 質問モードの思考レベル
+    pub question_reasoning_effort: QuestionReasoningEffort,
 }
 
 /// VR に出す A/B/X/Y ボタン1つ分。押せない(未設定)ボタンは薄く出す
@@ -65,6 +67,7 @@ impl OverlaySnapshot {
                 }
             }),
             photo_label: String::new(),
+            question_reasoning_effort: config.question_reasoning_effort,
         }
     }
 }
@@ -159,6 +162,8 @@ pub enum OverlayAction {
     OpenBindingUi,
     /// 右端の A/B/X/Y ボタン(0〜3)を押した
     ToggleAvatarButton(usize),
+    /// 質問の思考レベルを low → medium → high → low と回す
+    CycleQuestionReasoningEffort,
 }
 
 impl OverlayAction {
@@ -262,6 +267,10 @@ mod tests {
         assert_eq!(snapshot.vrchat_enabled, config.vrchat_enabled);
         assert_eq!(snapshot.proofread_enabled, config.proofread_enabled);
         assert_eq!(snapshot.mode, config.mode);
+        assert_eq!(
+            snapshot.question_reasoning_effort,
+            config.question_reasoning_effort
+        );
         assert!(snapshot.is_recording);
         assert_eq!(snapshot.last_transcription, "こんにちは");
         assert_eq!(snapshot.last_output, "こんにちは/Hello");
@@ -289,6 +298,7 @@ mod tests {
             last_output: String::new(),
             avatar_buttons: Default::default(),
             photo_label: String::new(),
+            question_reasoning_effort: QuestionReasoningEffort::Medium,
         }
     }
 
