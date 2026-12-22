@@ -195,6 +195,11 @@ struct App {
     tokio_runtime: Option<tokio::runtime::Runtime>,
     /// Grok の加工(校正/翻訳/質問)の結果を受け取る
     process_receiver: Option<Receiver<Result<String, String>>>,
+    /// 質問モードの SSE 進捗
+    progress_receiver: Option<Receiver<String>>,
+    /// VRChat へ出す進捗の最新文。2 秒制限で送れなかった分を tick で再送する
+    pending_vrchat_progress: Option<String>,
+    progress_gate: vrchat::ChatboxProgressGate,
     steamvr_overlay: Option<OverlayHandle>,
 
     /// A/B/X/Y の今のオン/オフ(起動時はすべてオフ)
@@ -258,6 +263,9 @@ impl App {
             transcription_receiver: None,
             tokio_runtime: None,
             process_receiver: None,
+            progress_receiver: None,
+            pending_vrchat_progress: None,
+            progress_gate: vrchat::ChatboxProgressGate::new(),
             steamvr_overlay,
             avatar_states: ToggleStates::default(),
             avatar_window: None,
@@ -482,6 +490,18 @@ impl App {
             return;
         }
 
+        // 質問モードの進捗。最終結果より先に反映する
+        if let Some(receiver) = &self.progress_receiver {
+            let updates: Vec<String> = receiver.try_iter().collect();
+            if !updates.is_empty() {
+                for msg in updates {
+                    self.apply_question_progress(&msg);
+                }
+                self.push_steamvr_snapshot();
+            }
+        }
+        self.flush_vrchat_progress();
+
         // Grok の加工結果を受け取る
         if let Some(ref receiver) = self.process_receiver
             && let Ok(result) = receiver.try_recv()
@@ -502,6 +522,8 @@ impl App {
                 }
             }
             self.process_receiver = None;
+            self.progress_receiver = None;
+            self.pending_vrchat_progress = None;
             self.push_steamvr_snapshot();
         }
 
@@ -733,6 +755,8 @@ impl App {
                 }
             }
             let (tx, rx) = channel::<Result<String, String>>();
+            let (progress_tx, progress_rx) = channel::<String>();
+            let question_mode = mode == Mode::Question;
             std::thread::spawn(move || {
                 let result = (|| {
                     let client = grok::GrokClient::new(api_key);
@@ -760,11 +784,15 @@ impl App {
                             } else {
                                 raw
                             };
+                            let progress_tx = progress_tx.clone();
                             let answer = question_with_optional_photo(
                                 &client,
                                 &source,
                                 &photo_dir,
                                 photo_recent_secs,
+                                |msg| {
+                                    let _ = progress_tx.send(msg.to_string());
+                                },
                             )?;
                             Ok(grok::render_template(
                                 &question_format,
@@ -778,6 +806,13 @@ impl App {
                 let _ = tx.send(result);
             });
             self.process_receiver = Some(rx);
+            if question_mode {
+                self.progress_receiver = Some(progress_rx);
+                self.pending_vrchat_progress = None;
+                self.progress_gate = vrchat::ChatboxProgressGate::new();
+            } else {
+                self.progress_receiver = None;
+            }
             self.status_message = match self.config.mode {
                 Mode::Echo => "校正中...".to_string(),
                 Mode::Translate => "翻訳中...".to_string(),
@@ -785,6 +820,34 @@ impl App {
             };
         }
         self.push_steamvr_snapshot();
+    }
+
+    /// 質問の途中経過をデスクトップ・VR の表示に出し、必要なら VRChat へも送る
+    fn apply_question_progress(&mut self, msg: &str) {
+        self.status_message = msg.to_string();
+        self.processed_output = msg.to_string();
+        if self.config.vrchat_enabled {
+            self.pending_vrchat_progress = Some(msg.to_string());
+        }
+    }
+
+    /// 進捗を VRChat チャットボックスへ送る。通知音なし、2 秒間隔、同一文は再送しない
+    fn flush_vrchat_progress(&mut self) {
+        if !self.config.vrchat_enabled {
+            self.pending_vrchat_progress = None;
+            return;
+        }
+        let Some(msg) = self.pending_vrchat_progress.clone() else {
+            return;
+        };
+        let formatted = vrchat::truncate_chatbox_text(&msg);
+        if self.progress_gate.allow(&formatted, Instant::now()) {
+            let client = vrchat::VRChatClient::new();
+            if let Err(e) = client.send_progress(&formatted) {
+                crate::log!("VRChat OSC error (progress): {}", e);
+            }
+            self.pending_vrchat_progress = None;
+        }
     }
 
     /// 出力先へ送る(クリップボード / アクティブウィンドウ / VRChat)
@@ -1336,9 +1399,10 @@ fn question_with_optional_photo(
     source: &str,
     photo_dir: &str,
     recent_secs: u64,
+    mut on_progress: impl FnMut(&str),
 ) -> Result<String, String> {
     if recent_secs == 0 {
-        return client.question(source);
+        return client.question_with_progress(source, on_progress);
     }
     match vrchat_photo::prepare_recent_photo(std::path::Path::new(photo_dir), recent_secs) {
         Ok(Some(photo)) => {
@@ -1347,15 +1411,21 @@ fn question_with_optional_photo(
                 photo.path.display(),
                 photo.qr_codes.len()
             );
-            client.ask_with_photo(source, &photo.data_url, &photo.qr_codes)
+            on_progress("写真を準備中...");
+            client.ask_with_photo_with_progress(
+                source,
+                &photo.data_url,
+                &photo.qr_codes,
+                on_progress,
+            )
         }
-        Ok(None) => client.question(source),
+        Ok(None) => client.question_with_progress(source, on_progress),
         Err(e) => {
             crate::log!(
                 "[Photo] 最近の写真を読めないのでテキストだけで質問する: {}",
                 e
             );
-            client.question(source)
+            client.question_with_progress(source, on_progress)
         }
     }
 }
@@ -1388,7 +1458,11 @@ fn run_photo_question_cli(prompt: &str) -> Result<(), String> {
         }
     }
     let client = grok::GrokClient::new(config.xai_api_key);
-    let answer = client.ask_with_photo(prompt, &photo.data_url, &photo.qr_codes)?;
+    eprintln!("写真を準備中...");
+    let answer =
+        client.ask_with_photo_with_progress(prompt, &photo.data_url, &photo.qr_codes, |msg| {
+            eprintln!("{}", msg)
+        })?;
     println!("answer: {}", answer);
     Ok(())
 }
