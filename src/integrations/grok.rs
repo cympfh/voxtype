@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::time::{Duration, Instant};
 
-use crate::config::TranslateModel;
+use crate::config::{QuestionReasoningEffort, TranslateModel};
 use crate::integrations::grok_stream::{
     SseBuffer, StreamAssembler, answer_preview, format_elapsed_secs, format_sse_log_line,
     format_usage,
@@ -23,7 +23,7 @@ const XAI_RESPONSES_URL: &str = "https://api.x.ai/v1/responses";
 const MODEL: &str = "grok-4.7";
 /// grok-4.7 は reasoning を無効化できないので最小の low を指定する(校正)
 const REASONING_EFFORT: &str = "low";
-/// 質問モードの Responses API。reasoning を付けるとストリームで推論サマリが出る
+/// 質問モードの Responses API の既定。実際の値は config.question_reasoning_effort
 const QUESTION_REASONING_EFFORT: &str = "medium";
 /// 無音のストリーム停滞を切る。各 read / send にかける
 const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(60);
@@ -301,19 +301,20 @@ impl GrokClient {
     /// 同じく、現在日時 (JST) を system メッセージで添える
     #[allow(dead_code)]
     pub fn question(&self, text: &str) -> Result<String, String> {
-        self.question_with_progress(text, |_| {})
+        self.question_with_progress(text, QuestionReasoningEffort::Medium, |_| {})
     }
 
     /// 質問。SSE の進捗を `on_progress` に渡す
     pub fn question_with_progress(
         &self,
         text: &str,
+        effort: QuestionReasoningEffort,
         on_progress: impl FnMut(&str),
     ) -> Result<String, String> {
         let now =
             chrono::Utc::now().with_timezone(&chrono::FixedOffset::east_opt(9 * 3600).unwrap());
         let now_message = format!("現在の日時（JST）: {}", now.format("%Y-%m-%d %H:%M:%S"));
-        let request = question_request(text, &now_message);
+        let request = question_request(text, &now_message, effort);
         self.post_responses_stream(
             &request,
             QuestionStreamMeta {
@@ -335,7 +336,13 @@ impl GrokClient {
         data_url: &str,
         qr_codes: &[String],
     ) -> Result<String, String> {
-        self.ask_with_photo_with_progress(question, data_url, qr_codes, |_| {})
+        self.ask_with_photo_with_progress(
+            question,
+            data_url,
+            qr_codes,
+            QuestionReasoningEffort::Medium,
+            |_| {},
+        )
     }
 
     /// 写真付き質問。SSE の進捗を `on_progress` に渡す
@@ -344,12 +351,13 @@ impl GrokClient {
         question: &str,
         data_url: &str,
         qr_codes: &[String],
+        effort: QuestionReasoningEffort,
         on_progress: impl FnMut(&str),
     ) -> Result<String, String> {
         let now =
             chrono::Utc::now().with_timezone(&chrono::FixedOffset::east_opt(9 * 3600).unwrap());
         let now_message = format!("現在の日時（JST）: {}", now.format("%Y-%m-%d %H:%M:%S"));
-        let request = photo_question_request(question, data_url, qr_codes, &now_message);
+        let request = photo_question_request(question, data_url, qr_codes, &now_message, effort);
         self.post_responses_stream(
             &request,
             QuestionStreamMeta {
@@ -528,11 +536,15 @@ fn translate_request<'a>(model: TranslateModel, prompt: &'a str, text: &'a str) 
 }
 
 /// テキストのみの質問 Responses API ペイロード。テストから中身を固定する
-pub fn question_request(text: &str, now_message: &str) -> serde_json::Value {
+pub fn question_request(
+    text: &str,
+    now_message: &str,
+    effort: QuestionReasoningEffort,
+) -> serde_json::Value {
     let request = ResponsesRequest {
         model: MODEL,
         reasoning: Reasoning {
-            effort: QUESTION_REASONING_EFFORT,
+            effort: effort.as_str(),
         },
         input: vec![
             ChatMessage {
@@ -618,11 +630,12 @@ pub fn photo_question_request(
     data_url: &str,
     qr_codes: &[String],
     now_message: &str,
+    effort: QuestionReasoningEffort,
 ) -> serde_json::Value {
     let request = PhotoResponsesRequest {
         model: MODEL.to_string(),
         reasoning: ReasoningOwned {
-            effort: QUESTION_REASONING_EFFORT.to_string(),
+            effort: effort.as_str().to_string(),
         },
         input: vec![
             PhotoInputItem::Text {
@@ -1293,7 +1306,11 @@ mod tests {
 
     #[test]
     fn test_question_request_payload_uses_medium_effort() {
-        let json = question_request("今日の天気は?", "現在の日時（JST）: 2026-12-22 12:00:00");
+        let json = question_request(
+            "今日の天気は?",
+            "現在の日時（JST）: 2026-12-22 12:00:00",
+            QuestionReasoningEffort::Medium,
+        );
         assert_eq!(json["model"], "grok-4.7");
         assert_eq!(json["reasoning"]["effort"], "medium");
         assert_eq!(json["stream"], true);
@@ -1310,12 +1327,33 @@ mod tests {
     }
 
     #[test]
+    fn test_question_request_payload_uses_configured_effort() {
+        for effort in QuestionReasoningEffort::ALL {
+            let text = question_request(
+                "今日の天気は?",
+                "現在の日時（JST）: 2026-12-22 12:00:00",
+                effort,
+            );
+            assert_eq!(text["reasoning"]["effort"], effort.as_str());
+            let photo = photo_question_request(
+                "これは何?",
+                "data:image/jpeg;base64,abc",
+                &[],
+                "現在の日時（JST）: 2026-12-22 12:00:00",
+                effort,
+            );
+            assert_eq!(photo["reasoning"]["effort"], effort.as_str());
+        }
+    }
+
+    #[test]
     fn test_photo_question_request_payload() {
         let json = photo_question_request(
             "これは何?",
             "data:image/jpeg;base64,abc",
             &["QR-PAYLOAD".into()],
             "現在の日時（JST）: 2026-12-22 12:00:00",
+            QuestionReasoningEffort::Medium,
         );
         assert_eq!(json["model"], "grok-4.7");
         assert_eq!(json["reasoning"]["effort"], "medium");
@@ -1375,6 +1413,7 @@ mod tests {
             "data:image/jpeg;base64,/9j/SECRETBASE64",
             &[],
             "現在の日時（JST）: 2026-12-22 12:00:00",
+            QuestionReasoningEffort::High,
         );
         let meta = QuestionStreamMeta {
             mode: "photo",
@@ -1402,7 +1441,7 @@ mod tests {
             meta.qr_count.unwrap()
         );
         assert!(line.contains("mode=photo"));
-        assert!(line.contains("effort=medium"));
+        assert!(line.contains("effort=high"));
         assert!(line.contains("photo=1280x720"));
         assert!(!line.contains("SECRETBASE64"));
         assert!(!line.contains("base64"));

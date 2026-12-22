@@ -13,7 +13,7 @@ slint::include_modules!();
 use audio::AudioRecorder;
 use audio::speech_to_text::SpeechToTextClient;
 use avatar_buttons::{AvatarButton, ParamType, ToggleStates};
-use config::{Config, Mode};
+use config::{Config, Mode, QuestionReasoningEffort};
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use integrations::{auto_input, grok, vrchat, vrchat_photo};
@@ -738,6 +738,7 @@ impl App {
             let question_format = self.config.question_format.clone();
             let photo_dir = self.config.vrchat_photo_dir.clone();
             let photo_recent_secs = self.config.vrchat_photo_recent_secs;
+            let question_effort = self.config.question_reasoning_effort;
             let raw = text;
             // 翻訳・質問モードでは結果を待たず、まずソースを VRChat へ送る。
             // 結果が来たらフォーマット済みの文でもう一度送り直す(chatbox は上書き表示)
@@ -790,6 +791,7 @@ impl App {
                                 &source,
                                 &photo_dir,
                                 photo_recent_secs,
+                                question_effort,
                                 |msg| {
                                     let _ = progress_tx.send(msg.to_string());
                                 },
@@ -938,6 +940,10 @@ impl App {
                 self.config.mode = mode;
                 self.invalidate_photo_label();
             }
+            OverlayAction::CycleQuestionReasoningEffort => {
+                self.config.question_reasoning_effort =
+                    self.config.question_reasoning_effort.cycle();
+            }
             OverlayAction::CallQvPen => {
                 if let Err(e) = auto_input::call_qvpen() {
                     crate::log!("call_qvpen error: {}", e);
@@ -986,6 +992,9 @@ impl App {
             Mode::Translate => 1,
             Mode::Question => 2,
         });
+        window.set_question_reasoning_effort_index(
+            self.config.question_reasoning_effort.index() as i32
+        );
         let langs: Vec<slint::SharedString> = self
             .config
             .translate_langs
@@ -1264,6 +1273,16 @@ fn wire_callbacks(window: &MainWindow, app: &Rc<RefCell<App>>) {
     {
         let app = app.clone();
         let weak = window.as_weak();
+        window.on_set_question_reasoning_effort(move |i| {
+            let Some(window) = weak.upgrade() else { return };
+            let mut app = app.borrow_mut();
+            app.config.question_reasoning_effort = QuestionReasoningEffort::from_index(i);
+            app.persist_and_push(&window);
+        });
+    }
+    {
+        let app = app.clone();
+        let weak = window.as_weak();
         window.on_set_lang_selected(move |lang| {
             let Some(window) = weak.upgrade() else { return };
             let mut app = app.borrow_mut();
@@ -1305,6 +1324,9 @@ fn wire_callbacks(window: &MainWindow, app: &Rc<RefCell<App>>) {
             window.set_question_pending_format(app.config.question_pending_format.clone().into());
             window.set_translate_langs_text(app.config.translate_langs.join("/").into());
             window.set_translate_model_index(app.config.translate_model.index() as i32);
+            window.set_question_reasoning_effort_index(
+                app.config.question_reasoning_effort.index() as i32,
+            );
             window.set_shortcut_key(app.config.shortcut_key.clone().into());
             window.set_vrchat_photo_dir(app.config.vrchat_photo_dir.clone().into());
             window.set_vrchat_photo_recent_secs(
@@ -1344,6 +1366,8 @@ fn wire_callbacks(window: &MainWindow, app: &Rc<RefCell<App>>) {
             }
             app.config.translate_model =
                 crate::config::TranslateModel::from_index(window.get_translate_model_index());
+            app.config.question_reasoning_effort =
+                QuestionReasoningEffort::from_index(window.get_question_reasoning_effort_index());
             app.config.shortcut_key = window.get_shortcut_key().trim().to_string();
             let photo_dir = window.get_vrchat_photo_dir().trim().to_string();
             app.config.vrchat_photo_dir = if photo_dir.is_empty() {
@@ -1399,10 +1423,11 @@ fn question_with_optional_photo(
     source: &str,
     photo_dir: &str,
     recent_secs: u64,
+    effort: crate::config::QuestionReasoningEffort,
     on_progress: impl FnMut(&str),
 ) -> Result<String, String> {
     if recent_secs == 0 {
-        return client.question_with_progress(source, on_progress);
+        return client.question_with_progress(source, effort, on_progress);
     }
     match vrchat_photo::prepare_recent_photo(std::path::Path::new(photo_dir), recent_secs) {
         Ok(Some(photo)) => {
@@ -1415,16 +1440,17 @@ fn question_with_optional_photo(
                 source,
                 &photo.data_url,
                 &photo.qr_codes,
+                effort,
                 on_progress,
             )
         }
-        Ok(None) => client.question_with_progress(source, on_progress),
+        Ok(None) => client.question_with_progress(source, effort, on_progress),
         Err(e) => {
             crate::log!(
                 "[Photo] 最近の写真を読めないのでテキストだけで質問する: {}",
                 e
             );
-            client.question_with_progress(source, on_progress)
+            client.question_with_progress(source, effort, on_progress)
         }
     }
 }
@@ -1457,10 +1483,13 @@ fn run_photo_question_cli(prompt: &str) -> Result<(), String> {
         }
     }
     let client = grok::GrokClient::new(config.xai_api_key);
-    let answer =
-        client.ask_with_photo_with_progress(prompt, &photo.data_url, &photo.qr_codes, |msg| {
-            eprintln!("{}", msg)
-        })?;
+    let answer = client.ask_with_photo_with_progress(
+        prompt,
+        &photo.data_url,
+        &photo.qr_codes,
+        config.question_reasoning_effort,
+        |msg| eprintln!("{}", msg),
+    )?;
     println!("answer: {}", answer);
     Ok(())
 }

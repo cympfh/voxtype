@@ -82,6 +82,22 @@ component ModeSegment inherits HorizontalLayout {
     }
 }
 
+// 質問の思考レベル。0=low 1=medium 2=high
+component EffortSegment inherits HorizontalLayout {
+    in-out property <int> effort: 1;
+    callback effort-changed(int);
+
+    spacing: 0px;
+    for label[i] in ["low", "medium", "high"]: Button {
+        text: label;
+        primary: root.effort == i;
+        clicked => {
+            root.effort = i;
+            root.effort-changed(i);
+        }
+    }
+}
+
 export component AvatarWindow inherits Window {
     title: "VR のボタン A/B/X/Y";
     width: 860px;
@@ -216,6 +232,8 @@ export component MainWindow inherits Window {
     in-out property <bool> vrchat-enabled: false;
     in-out property <bool> proofread-enabled: false;
     in-out property <int> mode: 0;
+    // 質問の思考レベル。0=low 1=medium 2=high
+    in-out property <int> question-reasoning-effort-index: 1;
     // 質問モードで最近の写真があるときの表示(例: 写真添付あり (21:34:12))
     in property <string> photo-label: "";
     // 翻訳先言語の候補(設定ページで編集)と現在の選択
@@ -257,6 +275,7 @@ export component MainWindow inherits Window {
     callback toggle-vrchat(bool);
     callback toggle-proofread(bool);
     callback set-mode(int);
+    callback set-question-reasoning-effort(int);
     callback set-lang-selected(string);
     callback call-qvpen();
     callback open-settings();
@@ -395,6 +414,14 @@ export component MainWindow inherits Window {
                         selected(v) => { root.set-lang-selected(v); }
                     }
                 }
+                if mode == 2: HorizontalBox {
+                    spacing: 8px;
+                    Text { text: "思考:"; vertical-alignment: center; }
+                    EffortSegment {
+                        effort <=> root.question-reasoning-effort-index;
+                        effort-changed(i) => { root.set-question-reasoning-effort(i); }
+                    }
+                }
                 if mode == 2 && photo-label != "": Text {
                     text: photo-label;
                     font-size: 12px;
@@ -497,6 +524,13 @@ export component MainWindow inherits Window {
                 ComboBox {
                     model: ["grok-4.20", "grok-4.7", "grok-4.5", "grok-4.3"];
                     current-index <=> root.translate-model-index;
+                }
+
+                Text { text: "質問の思考レベル:"; }
+                ComboBox {
+                    model: ["low", "medium", "high"];
+                    current-index <=> root.question-reasoning-effort-index;
+                    selected(_) => { root.set-question-reasoning-effort(root.question-reasoning-effort-index); }
                 }
 
                 Text { text: "翻訳フォーマット ({source} {translated} が使えます):"; }
