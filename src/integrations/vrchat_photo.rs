@@ -11,7 +11,7 @@ use image::codecs::jpeg::JpegEncoder;
 use image::{DynamicImage, GenericImageView, ImageReader};
 
 /// 送信用 JPEG の長辺の上限。これより小さい画像は拡大しない
-pub const MAX_LONG_EDGE: u32 = 1600;
+pub const MAX_LONG_EDGE: u32 = 1280;
 /// 送信用 JPEG の品質
 pub const JPEG_QUALITY: u8 = 88;
 /// VRChat が PNG を書き終わるまでの短い待ち
@@ -128,7 +128,7 @@ fn mtime_hms(path: &Path) -> Option<String> {
     Some(datetime.format("%H:%M:%S").to_string())
 }
 
-/// 最新写真を読み、QR を解読し、長辺 1600 以下の JPEG data URL にする。
+/// 最新写真を読み、QR を解読し、長辺 1280 以下の JPEG data URL にする。
 /// VRChat がまだ書き込み中なら少し待ってやり直す
 pub fn prepare_latest_photo(dir: &Path) -> Result<PreparedPhoto, String> {
     prepare_latest_photo_with_retry(dir, READ_ATTEMPTS, READ_RETRY_DELAY)
@@ -342,15 +342,15 @@ mod tests {
     #[test]
     fn resize_downscales_long_edge_and_keeps_small_images() {
         let wide = DynamicImage::ImageRgb8(RgbImage::from_pixel(3200, 1600, Rgb([1, 2, 3])));
-        let out = resize_to_max_long_edge(&wide, 1600);
-        assert_eq!(out.dimensions(), (1600, 800));
+        let out = resize_to_max_long_edge(&wide, MAX_LONG_EDGE);
+        assert_eq!(out.dimensions(), (1280, 640));
 
         let tall = DynamicImage::ImageRgb8(RgbImage::from_pixel(900, 1800, Rgb([1, 2, 3])));
-        let out = resize_to_max_long_edge(&tall, 1600);
-        assert_eq!(out.dimensions(), (800, 1600));
+        let out = resize_to_max_long_edge(&tall, MAX_LONG_EDGE);
+        assert_eq!(out.dimensions(), (640, 1280));
 
         let small = DynamicImage::ImageRgb8(RgbImage::from_pixel(640, 480, Rgb([1, 2, 3])));
-        let out = resize_to_max_long_edge(&small, 1600);
+        let out = resize_to_max_long_edge(&small, MAX_LONG_EDGE);
         assert_eq!(out.dimensions(), (640, 480));
     }
 
@@ -361,7 +361,7 @@ mod tests {
         write_png(&path, 2000, 1000, [20, 40, 60]);
         let prepared = prepare_photo_file(&path).unwrap();
         assert_eq!(prepared.original_dimensions, (2000, 1000));
-        assert_eq!(prepared.resized_dimensions, (1600, 800));
+        assert_eq!(prepared.resized_dimensions, (1280, 640));
         assert_eq!(prepared.timestamp_label, "09:08:07");
         assert!(prepared.qr_codes.is_empty());
         assert!(
@@ -375,7 +375,7 @@ mod tests {
             .unwrap();
         assert_eq!(&jpeg[0..2], &[0xFF, 0xD8]);
         let decoded = image::load_from_memory(&jpeg).unwrap();
-        assert_eq!(decoded.dimensions(), (1600, 800));
+        assert_eq!(decoded.dimensions(), (1280, 640));
         fs::remove_dir_all(&root).ok();
     }
 
