@@ -372,9 +372,6 @@ impl GrokClient {
         let started = Instant::now();
         let request_value = serde_json::to_value(request).unwrap_or(serde_json::Value::Null);
         log_question_start(&meta, &request_value);
-        if let Some(msg) = question_stream_opening_progress() {
-            on_progress(msg);
-        }
 
         // blocking reqwest の timeout は send と各 read に掛かる。全体上限は壁時計で見る
         let client = reqwest::blocking::Client::builder()
@@ -661,11 +658,6 @@ struct QuestionStreamMeta<'a> {
     question_len: usize,
     photo_dims: Option<(u32, u32)>,
     qr_count: Option<usize>,
-}
-
-/// 質問開始時の進捗。SSE の最初の実進捗まで出さず、認識結果を残す
-fn question_stream_opening_progress() -> Option<&'static str> {
-    None
 }
 
 fn wall_deadline_exceeded(elapsed: Duration) -> bool {
@@ -1352,12 +1344,17 @@ mod tests {
 
     #[test]
     fn test_question_stream_does_not_emit_thinking_placeholder() {
-        assert_eq!(question_stream_opening_progress(), None);
-        let mut emitted = Vec::new();
-        if let Some(msg) = question_stream_opening_progress() {
-            emitted.push(msg.to_string());
-        }
-        assert!(emitted.is_empty());
+        let src = include_str!("grok.rs");
+        let stream_fn = src
+            .split("fn post_responses_stream")
+            .nth(1)
+            .unwrap()
+            .split("fn chat(")
+            .next()
+            .unwrap();
+        assert!(!stream_fn.contains("考えています"));
+        assert!(!stream_fn.contains("写真を準備中"));
+        assert!(!stream_fn.contains("question_stream_opening_progress"));
     }
 
     #[test]

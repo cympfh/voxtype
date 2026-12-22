@@ -1399,7 +1399,7 @@ fn question_with_optional_photo(
     source: &str,
     photo_dir: &str,
     recent_secs: u64,
-    mut on_progress: impl FnMut(&str),
+    on_progress: impl FnMut(&str),
 ) -> Result<String, String> {
     if recent_secs == 0 {
         return client.question_with_progress(source, on_progress);
@@ -1411,7 +1411,6 @@ fn question_with_optional_photo(
                 photo.path.display(),
                 photo.qr_codes.len()
             );
-            on_progress("写真を準備中...");
             client.ask_with_photo_with_progress(
                 source,
                 &photo.data_url,
@@ -1458,7 +1457,6 @@ fn run_photo_question_cli(prompt: &str) -> Result<(), String> {
         }
     }
     let client = grok::GrokClient::new(config.xai_api_key);
-    eprintln!("写真を準備中...");
     let answer =
         client.ask_with_photo_with_progress(prompt, &photo.data_url, &photo.qr_codes, |msg| {
             eprintln!("{}", msg)
@@ -1509,5 +1507,20 @@ mod shortcut_tests {
         let speech = percentile(&[0.3; 100], 0.50);
         let t = (noise * speech).sqrt().clamp(0.001, 0.3);
         assert!(noise < t && t < speech);
+    }
+
+    #[test]
+    fn test_question_paths_do_not_emit_fixed_opening_progress() {
+        let src = include_str!("main.rs");
+        let photo_fn = src
+            .split("fn question_with_optional_photo")
+            .nth(1)
+            .unwrap()
+            .split("fn run_photo_question_cli")
+            .next()
+            .unwrap();
+        assert!(!photo_fn.contains("写真を準備中"));
+        assert!(!photo_fn.contains("考えています"));
+        assert!(!photo_fn.contains("on_progress("));
     }
 }
