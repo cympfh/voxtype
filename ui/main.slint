@@ -208,6 +208,10 @@ export component MainWindow inherits Window {
     in property <float> level: 0.0;
     in property <bool> level-below-threshold: false;
     in property <bool> steamvr-connected: false;
+    // 設定ページ最下部の自己アップデート
+    in property <string> app-version: "";
+    in property <string> update-button-label: "最新版をチェック";
+    in property <bool> update-button-enabled: true;
 
     // --- 送り先と加工(UI と Rust で同期する) ---
     in-out property <bool> clipboard-enabled: true;
@@ -264,6 +268,7 @@ export component MainWindow inherits Window {
     callback cancel-settings();
     callback open-avatar-settings();
     callback open-bindings();
+    callback update-button-clicked();
 
     // ============ メインのページ ============
     if !show-settings: VerticalBox {
@@ -548,6 +553,20 @@ export component MainWindow inherits Window {
                 text: "キャンセル";
                 min-width: 120px;
                 clicked => { root.cancel-settings(); }
+            }
+        }
+
+        HorizontalBox {
+            spacing: 10px;
+            alignment: start;
+            Text {
+                text: "v" + root.app-version;
+                vertical-alignment: center;
+            }
+            Button {
+                text: root.update-button-label;
+                enabled: root.update-button-enabled;
+                clicked => { root.update-button-clicked(); }
             }
         }
     }

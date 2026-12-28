@@ -16,7 +16,8 @@ use avatar_buttons::{AvatarButton, ParamType, ToggleStates};
 use config::{Config, Mode};
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
-use integrations::{auto_input, grok, vrchat, vrchat_photo};
+use integrations::updater::ReleaseInfo;
+use integrations::{auto_input, grok, updater, vrchat, vrchat_photo};
 use slint::Model;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -78,6 +79,7 @@ fn main() -> Result<(), slint::PlatformError> {
         window.set_device_index(app.selected_device_index as i32);
         window.set_silence_duration(app.config.silence_duration_secs);
         window.set_silence_threshold(app.config.silence_threshold);
+        window.set_app_version(env!("CARGO_PKG_VERSION").into());
     }
 
     wire_callbacks(&window, &app);
@@ -181,6 +183,36 @@ pub enum TranscriptionMessage {
     Error(String),
 }
 
+/// 設定ページの「最新版をチェック」ボタン1つが兼ねる状態
+enum UpdateState {
+    Idle,
+    Checking,
+    Error,
+    UpToDate,
+    Available(ReleaseInfo),
+    Downloading,
+    ReadyToRestart,
+}
+
+enum UpdateEvent {
+    /// Ok(Some) なら更新あり、Ok(None) なら既に最新
+    Checked(Result<Option<ReleaseInfo>, String>),
+    Downloaded(Result<std::path::PathBuf, String>),
+}
+
+/// UpdateState → ボタンのラベル
+fn update_button_label(state: &UpdateState) -> &str {
+    match state {
+        UpdateState::Idle => "最新版をチェック",
+        UpdateState::Checking => "確認中",
+        UpdateState::Error => "確認に失敗しました (APIエラー)",
+        UpdateState::UpToDate => "既に最新版です",
+        UpdateState::Available(_) => "最新版があります",
+        UpdateState::Downloading => "更新中...",
+        UpdateState::ReadyToRestart => "再起動しますか?",
+    }
+}
+
 struct App {
     config: Config,
     is_recording: bool,
@@ -231,6 +263,12 @@ struct App {
     photo_label_rx: Option<Receiver<String>>,
     last_photo_refresh: Option<Instant>,
     last_photo_watch: bool,
+
+    /// 設定ページの自己アップデートボタンの状態
+    update_state: UpdateState,
+    update_receiver: Option<Receiver<UpdateEvent>>,
+    /// ダウンロード済みの新しい exe (current_exe と同じフォルダの `voxtype.exe.update`)
+    update_download_path: Option<std::path::PathBuf>,
 }
 
 impl App {
@@ -281,6 +319,9 @@ impl App {
             photo_label_rx: None,
             last_photo_refresh: None,
             last_photo_watch: false,
+            update_state: UpdateState::Idle,
+            update_receiver: None,
+            update_download_path: None,
         };
         app.register_shortcut();
         app
@@ -527,6 +568,33 @@ impl App {
             self.push_steamvr_snapshot();
         }
 
+        // 自己アップデートのチェック/ダウンロード結果
+        if let Some(ref receiver) = self.update_receiver
+            && let Ok(event) = receiver.try_recv()
+        {
+            self.update_receiver = None;
+            match event {
+                UpdateEvent::Checked(Ok(Some(release))) => {
+                    self.update_state = UpdateState::Available(release);
+                }
+                UpdateEvent::Checked(Ok(None)) => {
+                    self.update_state = UpdateState::UpToDate;
+                }
+                UpdateEvent::Checked(Err(e)) => {
+                    crate::log!("最新版の確認に失敗: {}", e);
+                    self.update_state = UpdateState::Error;
+                }
+                UpdateEvent::Downloaded(Ok(path)) => {
+                    self.update_download_path = Some(path);
+                    self.update_state = UpdateState::ReadyToRestart;
+                }
+                UpdateEvent::Downloaded(Err(e)) => {
+                    crate::log!("更新のダウンロードに失敗: {}", e);
+                    self.update_state = UpdateState::Error;
+                }
+            }
+        }
+
         // オーバーレイからのアクション
         let steamvr_actions: Vec<OverlayAction> = self
             .steamvr_overlay
@@ -623,6 +691,75 @@ impl App {
         } else {
             "Recording stopped.".to_string()
         };
+    }
+
+    /// 設定ページの自己アップデートボタン。今の update_state によって
+    /// 「再チェック」「ダウンロード開始」「再起動」のどれかに分岐する
+    fn on_update_button_clicked(&mut self) {
+        match &self.update_state {
+            UpdateState::Idle | UpdateState::Error | UpdateState::UpToDate => {
+                self.start_check_update();
+            }
+            UpdateState::Checking | UpdateState::Downloading => {}
+            UpdateState::Available(release) => {
+                self.start_download_update(release.clone());
+            }
+            UpdateState::ReadyToRestart => {
+                self.restart_with_update();
+            }
+        }
+    }
+
+    fn start_check_update(&mut self) {
+        self.update_state = UpdateState::Checking;
+        let (tx, rx) = channel::<UpdateEvent>();
+        std::thread::spawn(move || {
+            let result = updater::fetch_latest_release().map(|release| {
+                if updater::is_newer(env!("CARGO_PKG_VERSION"), &release.version) {
+                    Some(release)
+                } else {
+                    None
+                }
+            });
+            let _ = tx.send(UpdateEvent::Checked(result));
+        });
+        self.update_receiver = Some(rx);
+    }
+
+    fn start_download_update(&mut self, release: ReleaseInfo) {
+        self.update_state = UpdateState::Downloading;
+        let (tx, rx) = channel::<UpdateEvent>();
+        std::thread::spawn(move || {
+            let result = (|| {
+                let current_exe = std::env::current_exe()
+                    .map_err(|e| format!("実行ファイルの場所が分かりません: {}", e))?;
+                let dest = current_exe.with_file_name("voxtype.exe.update");
+                updater::download_exe(&release.download_url, &dest)?;
+                Ok(dest)
+            })();
+            let _ = tx.send(UpdateEvent::Downloaded(result));
+        });
+        self.update_receiver = Some(rx);
+    }
+
+    fn restart_with_update(&mut self) {
+        let Some(new_exe) = self.update_download_path.clone() else {
+            return;
+        };
+        let current_exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                crate::log!("実行ファイルの場所が分かりません: {}", e);
+                self.update_state = UpdateState::Error;
+                return;
+            }
+        };
+        if let Err(e) = updater::apply_update_and_restart(&current_exe, &new_exe) {
+            crate::log!("自己アップデートの適用に失敗: {}", e);
+            self.update_state = UpdateState::Error;
+            return;
+        }
+        std::process::exit(0);
     }
 
     /// SteamVR が終わってアプリごと閉じるとき。録音を止め(文字起こしの結果は待たない)、
@@ -1019,6 +1156,11 @@ impl App {
                 .map(|o| o.is_connected())
                 .unwrap_or(false),
         );
+        window.set_update_button_label(update_button_label(&self.update_state).into());
+        window.set_update_button_enabled(!matches!(
+            self.update_state,
+            UpdateState::Checking | UpdateState::Downloading
+        ));
 
         // 警告(API キー未設定 / VR の異常)をまとめて出す
         let mut warnings: Vec<String> = Vec::new();
@@ -1278,6 +1420,12 @@ fn wire_callbacks(window: &MainWindow, app: &Rc<RefCell<App>>) {
             if let Err(e) = auto_input::call_qvpen() {
                 crate::log!("call_qvpen error: {}", e);
             }
+        });
+    }
+    {
+        let app = app.clone();
+        window.on_update_button_clicked(move || {
+            app.borrow_mut().on_update_button_clicked();
         });
     }
 
