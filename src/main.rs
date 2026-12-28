@@ -52,6 +52,7 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         }
     }
+    updater::finish_update(&args);
     applog::init();
     applog::install_panic_hook();
     crate::log!("[App] voxtype {} 起動", env!("CARGO_PKG_VERSION"));
