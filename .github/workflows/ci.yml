@@ -15,13 +15,59 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - name: Install build dependencies
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev libfontconfig1-dev
       - name: cargo fmt --check
         run: cargo fmt --check
+      - name: cargo clippy
+        run: cargo clippy --all-targets -- -D warnings
       - name: cargo test
         run: cargo test
+
+  # cfg(windows) のコードは Linux 向けの test では compile もされない。
+  # 配布する exe と同じく Linux から cross build し、できたテストを実際の Windows で実行する
+  windows-test-build:
+    runs-on: ubuntu-latest
+    env:
+      # 受け渡す exe を小さくする。panic の行番号は残る
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/setup-mingw
+      - name: cargo clippy (Windows target)
+        run: cargo clippy --all-targets --target x86_64-pc-windows-gnu -- -D warnings
+      - name: Build tests (Windows target)
+        run: |
+          exe=$(cargo test --no-run --target x86_64-pc-windows-gnu --message-format=json-render-diagnostics \
+            | jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable) | .executable')
+          cp "$exe" voxtype-tests.exe
+      - uses: actions/upload-artifact@v6
+        with:
+          name: voxtype-tests
+          path: voxtype-tests.exe
+          retention-days: 1
+
+  windows-test:
+    needs: windows-test-build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: voxtype-tests
+      - name: Run tests
+        shell: bash
+        # GUI 用の exe なので、終了を待たずに成功扱いになっていないか結果の行でも確かめる
+        run: |
+          ./voxtype-tests.exe 2>&1 | tee test.log
+          grep -q '^test result: ok\.' test.log
 
   windows-build:
     runs-on: ubuntu-latest

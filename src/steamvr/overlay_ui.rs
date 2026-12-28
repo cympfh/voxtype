@@ -267,7 +267,7 @@ fn small_button(ui: &mut egui::Ui, id: &str, rect: Rect, label: &str) -> bool {
         rect,
         Rounding::same(16.0),
         fill,
-        Stroke::new(1.0, color::CARD_BORDER),
+        Stroke::new(1.0_f32, color::CARD_BORDER),
     );
     p.text(
         rect.center(),
@@ -286,7 +286,12 @@ fn avatar_button(ui: &mut egui::Ui, i: usize, rect: Rect, view: AvatarButtonView
     let p = ui.painter().clone();
     let label = LABELS[i];
     if !view.configured {
-        p.circle(c, r - 1.0, color::BG, Stroke::new(1.0, color::CARD_BORDER));
+        p.circle(
+            c,
+            r - 1.0,
+            color::BG,
+            Stroke::new(1.0_f32, color::CARD_BORDER),
+        );
         p.text(
             c,
             egui::Align2::CENTER_CENTER,
@@ -305,7 +310,7 @@ fn avatar_button(ui: &mut egui::Ui, i: usize, rect: Rect, view: AvatarButtonView
     }
     let fill = lerp_color(color::CARD, color::ACCENT, t);
     let border = lerp_color(color::SUBTEXT, color::ACCENT, t);
-    p.circle(c, r - 5.0, fill, Stroke::new(2.0, border));
+    p.circle(c, r - 5.0, fill, Stroke::new(2.0_f32, border));
     if resp.is_pointer_button_down_on() {
         p.circle_filled(c, r - 5.0, Color32::from_black_alpha(60));
     } else if resp.hovered() {
@@ -362,7 +367,7 @@ fn card(ui: &egui::Ui, rect: Rect) {
         rect,
         Rounding::same(RADIUS),
         color::CARD,
-        Stroke::new(1.0, color::CARD_BORDER),
+        Stroke::new(1.0_f32, color::CARD_BORDER),
     );
 }
 
@@ -424,7 +429,7 @@ fn toggle_card(
                     pos2(row.left() + 18.0, row.top() + 6.0),
                     pos2(row.left() + 18.0, row.bottom() - 6.0),
                 ],
-                Stroke::new(2.0, color::CARD_BORDER),
+                Stroke::new(2.0_f32, color::CARD_BORDER),
             );
         }
         p.galley(
