@@ -78,7 +78,7 @@ pub fn draw(ctx: &egui::Context, kind: ToastKind) {
                 rect,
                 Rounding::same(rect.height() / 2.0),
                 Color32::from_rgba_unmultiplied(0x16, 0x19, 0x20, 240),
-                Stroke::new(1.5, color::CARD_BORDER),
+                Stroke::new(1.5_f32, color::CARD_BORDER),
             );
             // 左の丸いアイコン: 開始は赤い丸(録音ボタン)、終了は灰色の四角(停止)
             let c = pos2(rect.left() + rect.height() / 2.0, rect.center().y);
