@@ -135,12 +135,11 @@ fn press_enter() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(windows)))]
 mod tests {
     use super::*;
 
     #[test]
-    #[cfg(not(windows))]
     fn test_call_qvpen_unsupported_on_non_windows() {
         assert!(call_qvpen_sync().is_err());
     }

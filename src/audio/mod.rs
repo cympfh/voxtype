@@ -77,7 +77,6 @@ impl AudioRecorder {
         *self.recording_start_time.lock().unwrap() = Some(Instant::now());
 
         self.sample_rate = config.sample_rate().0;
-        let channels = config.channels();
         let chunk_size = (self.sample_rate as f32 * 0.1) as usize; // 100ms
 
         let last_sound_time = Arc::clone(&self.last_sound_time);
@@ -90,7 +89,6 @@ impl AudioRecorder {
             last_sound_time,
             current_max_amplitude,
             threshold,
-            channels,
             chunk_sender,
             chunk_size,
         )?;
@@ -130,10 +128,10 @@ fn build_input_stream(
     last_sound_time: Arc<Mutex<Instant>>,
     current_max_amplitude: Arc<Mutex<f32>>,
     threshold: f32,
-    channels: u16,
     chunk_sender: UnboundedSender<Vec<f32>>,
     chunk_size: usize,
 ) -> Result<cpal::Stream, String> {
+    let channels = config.channels();
     let stream_config: cpal::StreamConfig = config.clone().into();
     let err_fn = |err| crate::log!("An error occurred on the audio stream: {}", err);
     let mut local_chunk: Vec<f32> = Vec::with_capacity(chunk_size);

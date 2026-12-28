@@ -366,10 +366,10 @@ fn run_session(
         let events = poll_overlay_events(lib, overlay_handle);
         match renderer.render(latest, events) {
             Ok((texture, actions)) => {
-                if !actions.is_empty() {
-                    if let Err(e) = trigger_laser_mouse_haptic_vibration(lib, overlay_handle) {
-                        crate::log!("[SteamVR] TriggerLaserMouseHapticVibration 失敗: {}", e);
-                    }
+                if !actions.is_empty()
+                    && let Err(e) = trigger_laser_mouse_haptic_vibration(lib, overlay_handle)
+                {
+                    crate::log!("[SteamVR] TriggerLaserMouseHapticVibration 失敗: {}", e);
                 }
                 for action in actions {
                     if action == OverlayAction::OpenBindingUi {

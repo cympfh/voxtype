@@ -366,7 +366,8 @@ mod tests {
 
     #[test]
     fn test_overlay_fields_reflects_each_toggle_flag_independently() {
-        let setters: Vec<(fn(&mut OverlaySnapshot), usize)> = vec![
+        type SetFlag = fn(&mut OverlaySnapshot);
+        let setters: Vec<(SetFlag, usize)> = vec![
             (|s| s.clipboard_enabled = true, 0),
             (|s| s.auto_input_enabled = true, 1),
             (|s| s.auto_input_send_enter = true, 2),

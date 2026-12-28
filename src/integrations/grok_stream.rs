@@ -411,11 +411,11 @@ impl ProgressTracker {
             // 新しい part は前の要約を置き換える。先頭からの連結はしない
             self.summary.clear();
         }
-        if typ == "response.reasoning_summary_text.delta" {
-            if let Some(delta) = event.get("delta").and_then(|v| v.as_str()) {
-                self.summary.push_str(delta);
-                return self.emit_summary();
-            }
+        if typ == "response.reasoning_summary_text.delta"
+            && let Some(delta) = event.get("delta").and_then(|v| v.as_str())
+        {
+            self.summary.push_str(delta);
+            return self.emit_summary();
         }
         if typ == "response.reasoning_summary_part.done"
             && let Some(text) = event.pointer("/part/text").and_then(|v| v.as_str())
@@ -438,10 +438,9 @@ impl ProgressTracker {
                 && is_tool_type(ityp)
                 && !self.has_rich_message
                 && !self.answer_started
+                && let Some(fallback) = fallback_for_tool(ityp)
             {
-                if let Some(fallback) = fallback_for_tool(ityp) {
-                    return self.emit(fallback.to_string());
-                }
+                return self.emit(fallback.to_string());
             }
         }
 
