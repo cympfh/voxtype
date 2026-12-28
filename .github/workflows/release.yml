@@ -26,12 +26,16 @@ jobs:
       - name: Generate SHA256SUMS
         working-directory: target/x86_64-pc-windows-gnu/release
         run: sha256sum voxtype.exe > SHA256SUMS
-      - name: Create GitHub Release
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
         run: |
-          gh release create "${{ github.ref_name }}" \
+          # GitHub の画面から Release を作るとタグも同時に push されるため、既存なら添付だけ行う
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes
+          fi
+          gh release upload "$TAG" \
             target/x86_64-pc-windows-gnu/release/voxtype.exe \
             target/x86_64-pc-windows-gnu/release/SHA256SUMS \
-            --title "${{ github.ref_name }}" \
-            --generate-notes
+            --clobber
