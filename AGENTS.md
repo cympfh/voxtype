@@ -31,6 +31,8 @@ SteamVR overlay / OpenVR FFI / WGL code is `#[cfg(windows)]`. Host `cargo test` 
 
 `make lint` (`clippy -- -D warnings`) and all builds (host / Windows target, including tests) are warning-free. Keep them that way. Host clippy never sees `#[cfg(windows)]` code, so also run `cargo clippy --all-targets --target x86_64-pc-windows-gnu -- -D warnings`.
 
+CI (`.github/workflows/ci.yml`) runs fmt, clippy (host and Windows target), host tests, and the Windows-target tests: `windows-test-build` cross-compiles the test exe on Linux and `windows-test` runs it on `windows-latest`. Building on a Windows runner does not link (the icon resource comes out in MSVC format). CI uses the latest stable Rust, so it can report lints an older local toolchain does not.
+
 ## Architecture
 
 Single-window **Slint** app (fluent style; UI declared in `ui/main.slint`, compiled by `build.rs`) plus a `SystemTrayIcon` (`VoxtypeTray` in the same file). All mutable state lives in the `App` struct in `src/main.rs`; UI events are Slint callbacks mutating `App`, and a repeating `slint::Timer` (50 ms) calls `App::tick()` which drains channels, auto-stops on silence, hides the window to the tray when it is minimized, and pushes state back into window properties. The 50 ms tick, the global shortcut, and the SteamVR overlay thread keep running while the window is hidden. Closing the window (or the tray menu's 終了) still quits the app. Tray show/hide/quit decisions live in `src/tray.rs` so they can be unit-tested. Cross-thread communication is channel-based:
@@ -89,6 +91,7 @@ The overlay renderer has its **own** `egui::Context` and must load `fonts/NotoSa
 - `src/audio/` — mic capture + STT client (things that touch raw audio samples)
 - `src/integrations/` — everything that talks to an external system by sending already-transcribed text (VRChat OSC, Grok HTTP via `grok.rs`, OS-level auto-input/QvPen via `enigo`/`windows-sys`)
   - `grok_stream.rs` — SSE buffering, Question-mode progress messages, streamed answer extraction (host-testable)
+  - `updater.rs` — self-update from GitHub Releases: verify against `SHA256SUMS`, rename the running exe to `.old`, put the new one in place, spawn it with `--updated-from <pid>`. Do not go through `cmd.exe` (Rust escapes `"` as `\"`, which cmd cannot parse; issue #35)
   - `vrchat_photo.rs` — latest/recent VRChat screenshot discovery, resize to JPEG, local QR decode (host-testable)
 - `src/steamvr/` — SteamVR dashboard overlay
   - `bridge.rs` — all OS: `OverlaySnapshot` / `OverlayAction` / `OverlayHandle` / `start()` (non-Windows always `None`) / `overlay_fields()`
