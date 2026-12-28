@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-28
+
+### Changed
+
+- GitHub Actions で CI (fmt / test / Windows クロスビルド確認) とタグ push 時の自動リリース (exe + SHA256SUMS) を追加した。コード変更はなし
+
 ## [0.13.0] - 2026-12-28
 
 ### Added
