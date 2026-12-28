@@ -29,7 +29,7 @@ VRChat, SteamVR overlay, and the GUI only run meaningfully on Windows. This repo
 
 SteamVR overlay / OpenVR FFI / WGL code is `#[cfg(windows)]`. Host `cargo test` / `cargo build` never compiles those files; always also run `cargo build --target x86_64-pc-windows-gnu` when touching `src/steamvr/`.
 
-`make lint` (`clippy -- -D warnings`) currently fails on a pre-existing warning set (dead_code on Windows-gated types in host builds, `too_many_arguments`, `field_reassign_with_default` in tests, etc.). Do not treat that as a regression unless the set grows. New clippy errors in code you touch should still be fixed.
+`make lint` (`clippy -- -D warnings`) and all builds (host / Windows target, including tests) are warning-free. Keep them that way. Host clippy never sees `#[cfg(windows)]` code, so also run `cargo clippy --all-targets --target x86_64-pc-windows-gnu -- -D warnings`.
 
 ## Architecture
 

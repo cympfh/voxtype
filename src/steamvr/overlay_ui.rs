@@ -612,9 +612,9 @@ fn text_card(ui: &mut egui::Ui, snapshot: &OverlaySnapshot, rect: Rect) {
     }
 }
 
-/// テストから今のスクロール位置を見る
 #[cfg(test)]
 thread_local! {
+    /// テストから今のスクロール位置を見る
     static TEXT_SCROLL_PROBE: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
 }
 

@@ -18,17 +18,17 @@ struct WsEvent {
 
 #[derive(Debug)]
 pub enum SttError {
-    NetworkError(String),
-    ApiError(String),
-    ParseError(String),
+    Network(String),
+    Api(String),
+    Parse(String),
 }
 
 impl std::fmt::Display for SttError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            SttError::NetworkError(msg) => write!(f, "Network error: {}", msg),
-            SttError::ApiError(msg) => write!(f, "API error: {}", msg),
-            SttError::ParseError(msg) => write!(f, "Parse error: {}", msg),
+            SttError::Network(msg) => write!(f, "Network error: {}", msg),
+            SttError::Api(msg) => write!(f, "API error: {}", msg),
+            SttError::Parse(msg) => write!(f, "Parse error: {}", msg),
         }
     }
 }
@@ -57,17 +57,17 @@ impl SpeechToTextClient {
 
         let mut request = url
             .into_client_request()
-            .map_err(|e| SttError::NetworkError(e.to_string()))?;
+            .map_err(|e| SttError::Network(e.to_string()))?;
         request.headers_mut().insert(
             "Authorization",
             format!("Bearer {}", self.api_key).parse().map_err(
-                |e: reqwest::header::InvalidHeaderValue| SttError::NetworkError(e.to_string()),
+                |e: reqwest::header::InvalidHeaderValue| SttError::Network(e.to_string()),
             )?,
         );
 
         let (ws_stream, _) = connect_async(request)
             .await
-            .map_err(|e| SttError::NetworkError(format!("WebSocket connect failed: {}", e)))?;
+            .map_err(|e| SttError::Network(format!("WebSocket connect failed: {}", e)))?;
 
         let (mut ws_sink, mut ws_read) = ws_stream.split();
 
@@ -75,21 +75,21 @@ impl SpeechToTextClient {
         loop {
             match ws_read.next().await {
                 Some(Ok(Message::Text(text))) => {
-                    let event: WsEvent = serde_json::from_str(&text)
-                        .map_err(|e| SttError::ParseError(e.to_string()))?;
+                    let event: WsEvent =
+                        serde_json::from_str(&text).map_err(|e| SttError::Parse(e.to_string()))?;
                     if event.event_type == "transcript.created" {
                         break;
                     }
                     if event.event_type == "error" {
                         let msg = event.message.unwrap_or("Connection error".to_string());
-                        return Err(SttError::ApiError(msg));
+                        return Err(SttError::Api(msg));
                     }
                 }
                 Some(Err(e)) => {
-                    return Err(SttError::NetworkError(format!("WS recv error: {}", e)));
+                    return Err(SttError::Network(format!("WS recv error: {}", e)));
                 }
                 None => {
-                    return Err(SttError::NetworkError(
+                    return Err(SttError::Network(
                         "Connection closed before ready".to_string(),
                     ));
                 }
@@ -108,14 +108,14 @@ impl SpeechToTextClient {
                             let bytes = to_pcm16_bytes(&samples);
                             ws_sink.send(Message::Binary(bytes))
                                 .await
-                                .map_err(|e| SttError::NetworkError(e.to_string()))?;
+                                .map_err(|e| SttError::Network(e.to_string()))?;
                         }
                         None => {
                             ws_sink.send(Message::Text(
                                 r#"{"type":"audio.done"}"#.to_string()
                             ))
                             .await
-                            .map_err(|e| SttError::NetworkError(e.to_string()))?;
+                            .map_err(|e| SttError::Network(e.to_string()))?;
                             audio_done = true;
                         }
                     }
