@@ -2,7 +2,7 @@
 //! 自動では動かない(設定画面のボタンを押したときだけ)。
 
 use serde::Deserialize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const REPO: &str = "cympfh/voxtype";
 const ASSET_NAME: &str = "voxtype.exe";
@@ -108,41 +108,106 @@ pub fn download_exe(url: &str, dest: &Path) -> Result<(), String> {
     std::fs::write(dest, bytes).map_err(|e| format!("ファイルの保存に失敗: {}", e))
 }
 
-/// 自分を再起動して新しい exe に差し替えるヘルパースクリプト。
-/// 実行中の exe は直接上書きできないので、別プロセスに
-/// 「少し待つ → 新しい exe を現在の exe の場所へ move → 起動」をやらせる。
-/// Windows 専用の apply_update_and_restart からのみ呼ばれるため、
-/// non-Windows host build では dead_code になる
-#[cfg_attr(not(windows), allow(dead_code))]
-fn build_restart_script(new_exe: &str, current_exe: &str) -> String {
-    format!(
-        "ping 127.0.0.1 -n 2 > nul & move /Y \"{new_exe}\" \"{current_exe}\" & start \"\" \"{current_exe}\"",
-        new_exe = new_exe,
-        current_exe = current_exe,
-    )
+/// 更新後の exe に渡す引数。次に更新前のプロセス ID が続く
+const UPDATED_FROM_ARG: &str = "--updated-from";
+
+/// 更新前の exe の退避先
+fn backup_path(current_exe: &Path) -> PathBuf {
+    let mut name = current_exe.as_os_str().to_os_string();
+    name.push(".old");
+    PathBuf::from(name)
 }
 
-#[cfg(windows)]
-pub fn apply_update_and_restart(current_exe: &Path, new_exe: &Path) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    let script = build_restart_script(
-        &new_exe.display().to_string(),
-        &current_exe.display().to_string(),
-    );
-    std::process::Command::new("cmd.exe")
-        .args(["/C", &script])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|e| format!("再起動ヘルパーの起動に失敗: {}", e))?;
+/// current_exe を退避して new_exe をその場所に置く。
+/// Windows では実行中の exe を上書きできないが、同じフォルダ内での rename はできる。
+/// 置けなかったときは元に戻す
+fn swap_exe(current_exe: &Path, new_exe: &Path) -> Result<(), String> {
+    if !new_exe.is_file() {
+        return Err(format!(
+            "新しい exe が見つかりません: {}",
+            new_exe.display()
+        ));
+    }
+    let backup = backup_path(current_exe);
+    std::fs::rename(current_exe, &backup).map_err(|e| format!("現在の exe の退避に失敗: {}", e))?;
+    if let Err(e) = std::fs::rename(new_exe, current_exe) {
+        let restored = std::fs::rename(&backup, current_exe);
+        return Err(match restored {
+            Ok(()) => format!("新しい exe の配置に失敗: {}", e),
+            Err(e2) => format!(
+                "新しい exe の配置に失敗: {} (元の exe も戻せません: {}。{} に残っています)",
+                e,
+                e2,
+                backup.display()
+            ),
+        });
+    }
     Ok(())
 }
 
-#[cfg(not(windows))]
-pub fn apply_update_and_restart(_current_exe: &Path, _new_exe: &Path) -> Result<(), String> {
-    Err("自己アップデートは Windows でのみサポートしています".to_string())
+/// exe を差し替えて新しい方を起動する。成功したら、呼び出し側はすぐに終了すること
+/// (起動した側が wait_for_previous_process でこのプロセスの終了を待つ)。
+/// cmd.exe は使わない: Rust が引数の `"` を `\"` に変え、cmd.exe がそれを解釈できない (#35)
+pub fn apply_update_and_restart(current_exe: &Path, new_exe: &Path) -> Result<(), String> {
+    swap_exe(current_exe, new_exe)?;
+    let spawned = std::process::Command::new(current_exe)
+        .arg(UPDATED_FROM_ARG)
+        .arg(std::process::id().to_string())
+        .spawn();
+    if let Err(e) = spawned {
+        // 起動できない exe を残さない
+        let restored = std::fs::rename(current_exe, new_exe)
+            .and_then(|_| std::fs::rename(backup_path(current_exe), current_exe));
+        return Err(match restored {
+            Ok(()) => format!("新しい exe の起動に失敗: {}", e),
+            Err(e2) => format!(
+                "新しい exe の起動に失敗: {} (元の exe も戻せません: {})",
+                e, e2
+            ),
+        });
+    }
+    Ok(())
 }
+
+/// 更新直後の起動なら、更新前のプロセス ID を返す
+fn updated_from_pid(args: &[String]) -> Option<u32> {
+    let i = args.iter().position(|a| a == UPDATED_FROM_ARG)?;
+    args.get(i + 1)?.parse().ok()
+}
+
+/// 更新直後の起動なら、更新前のプロセスの終了を待って、退避した exe を消す。
+/// 先に進むと、ショートカットキーや SteamVR のオーバーレイを更新前のプロセスと取り合う
+pub fn finish_update(args: &[String]) {
+    let Some(pid) = updated_from_pid(args) else {
+        return;
+    };
+    wait_for_previous_process(pid);
+    if let Ok(current_exe) = std::env::current_exe() {
+        // 消せなくても次の更新で上書きされる
+        let _ = std::fs::remove_file(backup_path(&current_exe));
+    }
+}
+
+#[cfg(windows)]
+fn wait_for_previous_process(pid: u32) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+    const TIMEOUT_MS: u32 = 10_000;
+    // SAFETY: OpenProcess が返したハンドルだけを使い、最後に閉じる
+    unsafe {
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        // すでに終了していれば開けない
+        if !handle.is_null() {
+            WaitForSingleObject(handle, TIMEOUT_MS);
+            CloseHandle(handle);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn wait_for_previous_process(_pid: u32) {}
 
 #[cfg(test)]
 mod tests {
@@ -204,10 +269,124 @@ mod tests {
         assert!(parse_release_json("not json").is_err());
     }
 
+    /// 空白・`&`・日本語を含むフォルダでも動くことを確かめるため、名前にわざと入れる
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "voxtype updater & テスト {} {}",
+            tag,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
-    fn restart_script_moves_new_exe_over_current_then_starts_it() {
-        let script = build_restart_script(r"C:\apps\voxtype.exe.update", r"C:\apps\voxtype.exe");
-        assert!(script.contains(r#"move /Y "C:\apps\voxtype.exe.update" "C:\apps\voxtype.exe""#));
-        assert!(script.contains(r#"start "" "C:\apps\voxtype.exe""#));
+    fn swap_exe_replaces_current_and_keeps_backup() {
+        let dir = temp_dir("swap");
+        let current = dir.join("voxtype.exe");
+        let new = dir.join("voxtype.exe.update");
+        std::fs::write(&current, "old").unwrap();
+        std::fs::write(&new, "new").unwrap();
+        // 前回の更新の残りがあっても成功する
+        std::fs::write(backup_path(&current), "older").unwrap();
+
+        swap_exe(&current, &new).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&current).unwrap(), "new");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("voxtype.exe.old")).unwrap(),
+            "old"
+        );
+        assert!(!new.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn swap_exe_leaves_current_untouched_when_new_is_missing() {
+        let dir = temp_dir("missing");
+        let current = dir.join("voxtype.exe");
+        std::fs::write(&current, "old").unwrap();
+
+        assert!(swap_exe(&current, &dir.join("voxtype.exe.update")).is_err());
+
+        assert_eq!(std::fs::read_to_string(&current).unwrap(), "old");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn apply_update_rolls_back_when_new_exe_cannot_start() {
+        let dir = temp_dir("rollback");
+        let current = dir.join("voxtype.exe");
+        let new = dir.join("voxtype.exe.update");
+        std::fs::write(&current, "old").unwrap();
+        std::fs::write(&new, "not an executable").unwrap();
+
+        assert!(apply_update_and_restart(&current, &new).is_err());
+
+        assert_eq!(std::fs::read_to_string(&current).unwrap(), "old");
+        assert!(new.exists());
+        assert!(!backup_path(&current).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn updated_from_pid_reads_only_valid_argument() {
+        let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            updated_from_pid(&args(&["voxtype.exe", "--updated-from", "123"])),
+            Some(123)
+        );
+        assert_eq!(updated_from_pid(&args(&["voxtype.exe"])), None);
+        assert_eq!(
+            updated_from_pid(&args(&["voxtype.exe", "--updated-from"])),
+            None
+        );
+        assert_eq!(
+            updated_from_pid(&args(&["voxtype.exe", "--updated-from", "x"])),
+            None
+        );
+    }
+
+    /// 実行中の exe を本当に差し替えて起動できるか、Windows の小さな exe で確かめる
+    #[cfg(windows)]
+    #[test]
+    fn apply_update_replaces_running_exe_and_starts_new_one() {
+        use std::process::{Command, Stdio};
+        let system32 = PathBuf::from(std::env::var("SystemRoot").unwrap()).join("System32");
+        let dir = temp_dir("running");
+        let current = dir.join("voxtype.exe");
+        let new = dir.join("voxtype.exe.update");
+        std::fs::copy(system32.join("ping.exe"), &current).unwrap();
+        std::fs::copy(system32.join("hostname.exe"), &new).unwrap();
+        let new_bytes = std::fs::read(&new).unwrap();
+        let mut running = Command::new(&current)
+            .args(["127.0.0.1", "-n", "30"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let result = apply_update_and_restart(&current, &new);
+        let still_running = running.try_wait().unwrap().is_none();
+        let _ = running.kill();
+        let _ = running.wait();
+
+        result.unwrap();
+        assert!(still_running);
+        assert_eq!(std::fs::read(&current).unwrap(), new_bytes);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wait_for_previous_process_blocks_until_exit() {
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("ping.exe")
+            .args(["127.0.0.1", "-n", "3"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_for_previous_process(child.id());
+        assert!(child.try_wait().unwrap().is_some());
     }
 }
