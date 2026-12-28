@@ -11,8 +11,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install ALSA dev headers
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libfontconfig1-dev
       - name: cargo fmt --check
         run: cargo fmt --check
       - name: cargo test
