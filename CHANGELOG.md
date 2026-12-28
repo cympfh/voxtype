@@ -7,11 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-28
+
 ### Added
 
 - 質問モード(テキストのみ / 最近の写真添付)で、Grok の Responses API をストリーミングし、推論サマリ・検索・ページ確認・回答作成の進捗をデスクトップ、SteamVR オーバーレイ、VRChat チャットボックスに出す。チャットボックスへの進捗は通知音なし、2 秒間隔、同一文は再送しない
 - 質問モードの Grok リクエスト開始、SSE イベントごとの経過秒、完了時の status / usage / 回答プレビュー、エラーとタイムアウトを `voxtype.log` に `[Question]` / `[Grok]` で残す
 - 質問の思考レベル (`question_reasoning_effort`) をメイン画面、設定画面、SteamVR オーバーレイから切り替えられるようにした
+- 録音開始・終了を Windows の通知音(開始 880Hz / 終了 440Hz、80ms)で知らせるようにした。F9 などのショートカットでトグルしても画面を見ずに分かる
+- 設定画面の一番下にバージョン表示と「最新版をチェック」ボタンを追加した。GitHub Releases の最新版を確認し、新しければダウンロードしてボタンから再起動・適用できる
 
 ### Changed
 
