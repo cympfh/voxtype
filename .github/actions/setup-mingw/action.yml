@@ -1,0 +1,33 @@
+name: Set up mingw-w64
+description: x86_64 Windows 向けの mingw-w64 を入れる。.deb を cache し、hit したら Ubuntu のミラーに触らない
+
+runs:
+  using: composite
+  steps:
+    - name: Get Ubuntu version
+      id: os
+      shell: bash
+      run: echo "version=$(. /etc/os-release && echo "$VERSION_ID")" >> "$GITHUB_OUTPUT"
+    - uses: actions/cache@v5
+      id: cache
+      with:
+        path: ~/mingw-debs
+        # 入れるパッケージを変えたら末尾の番号を上げる
+        key: mingw-debs-ubuntu-${{ steps.os.outputs.version }}-x86_64-win32-v1
+    - name: Download packages
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      # mingw-w64 一式は i686 用と posix スレッド版も含み 278 MB ある。
+      # 使うのは x86_64 の win32 スレッド版(一式を入れたときの既定)だけ
+      run: |
+        sudo apt-get update
+        sudo apt-get clean
+        sudo apt-get install -y --download-only g++-mingw-w64-x86-64-win32
+        mkdir -p ~/mingw-debs
+        cp /var/cache/apt/archives/*.deb ~/mingw-debs/
+    - name: Install packages
+      shell: bash
+      run: |
+        sudo dpkg -i ~/mingw-debs/*.deb
+        x86_64-w64-mingw32-gcc --version
+        x86_64-w64-mingw32-windres --version
