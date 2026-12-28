@@ -6,12 +6,14 @@ use std::path::{Path, PathBuf};
 
 const REPO: &str = "cympfh/voxtype";
 const ASSET_NAME: &str = "voxtype.exe";
+const CHECKSUMS_NAME: &str = "SHA256SUMS";
 const USER_AGENT: &str = "voxtype-updater";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseInfo {
     pub version: String,
     pub download_url: String,
+    pub checksums_url: String,
 }
 
 #[derive(Deserialize)]
@@ -26,18 +28,22 @@ struct ReleaseAsset {
     browser_download_url: String,
 }
 
-/// GitHub Releases API のレスポンス本文から、voxtype.exe アセットの情報だけ取り出す
+/// GitHub Releases API のレスポンス本文から、voxtype.exe と SHA256SUMS の URL を取り出す
 fn parse_release_json(body: &str) -> Result<ReleaseInfo, String> {
     let response: ReleaseResponse =
         serde_json::from_str(body).map_err(|e| format!("リリース情報の解析に失敗: {}", e))?;
-    let asset = response
-        .assets
-        .into_iter()
-        .find(|a| a.name == ASSET_NAME)
-        .ok_or_else(|| format!("リリースに {} が見つかりません", ASSET_NAME))?;
+    let asset_url = |name: &str| {
+        response
+            .assets
+            .iter()
+            .find(|a| a.name == name)
+            .map(|a| a.browser_download_url.clone())
+            .ok_or_else(|| format!("リリースに {} が見つかりません", name))
+    };
     Ok(ReleaseInfo {
+        download_url: asset_url(ASSET_NAME)?,
+        checksums_url: asset_url(CHECKSUMS_NAME)?,
         version: response.tag_name,
-        download_url: asset.browser_download_url,
     })
 }
 
@@ -85,27 +91,58 @@ pub fn is_newer(current: &str, latest: &str) -> bool {
     }
 }
 
-/// 新しい voxtype.exe を dest にダウンロードする
-pub fn download_exe(url: &str, dest: &Path) -> Result<(), String> {
+/// SHA256SUMS (`<16進64桁>  <ファイル名>` の行) から name のハッシュを取り出す
+fn find_checksum(sums: &str, name: &str) -> Option<String> {
+    sums.lines().find_map(|line| {
+        let (hash, file) = line.split_once(char::is_whitespace)?;
+        // `*` は sha256sum のバイナリモードの印
+        let file = file.trim().trim_start_matches('*');
+        let valid = hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit());
+        (file == name && valid).then(|| hash.to_ascii_lowercase())
+    })
+}
+
+/// ダウンロードした exe が SHA256SUMS と一致するか確かめる
+fn verify_checksum(exe: &[u8], sums: &str) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    let expected = find_checksum(sums, ASSET_NAME)
+        .ok_or_else(|| format!("{} に {} がありません", CHECKSUMS_NAME, ASSET_NAME))?;
+    let actual = format!("{:x}", Sha256::digest(exe));
+    if actual != expected {
+        return Err(format!(
+            "ダウンロードした exe のハッシュが一致しません (期待 {} / 実際 {})",
+            expected, actual
+        ));
+    }
+    Ok(())
+}
+
+/// 新しい voxtype.exe をダウンロードし、SHA256SUMS と一致したときだけ dest に保存する
+pub fn download_exe(release: &ReleaseInfo, dest: &Path) -> Result<(), String> {
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(120))
         .build()
         .map_err(|e| format!("HTTP クライアントの作成に失敗: {}", e))?;
+    let get = |url: &str| -> Result<Vec<u8>, String> {
+        let response = client
+            .get(url)
+            .header("User-Agent", USER_AGENT)
+            .send()
+            .map_err(|e| format!("ダウンロードに失敗: {}", e))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(format!("ダウンロード HTTP {}", status));
+        }
+        let bytes = response
+            .bytes()
+            .map_err(|e| format!("ダウンロードした内容の読み取りに失敗: {}", e))?;
+        Ok(bytes.to_vec())
+    };
 
-    let response = client
-        .get(url)
-        .header("User-Agent", USER_AGENT)
-        .send()
-        .map_err(|e| format!("ダウンロードに失敗: {}", e))?;
-
-    let status = response.status();
-    if !status.is_success() {
-        return Err(format!("ダウンロード HTTP {}", status));
-    }
-    let bytes = response
-        .bytes()
-        .map_err(|e| format!("ダウンロードした内容の読み取りに失敗: {}", e))?;
-    std::fs::write(dest, bytes).map_err(|e| format!("ファイルの保存に失敗: {}", e))
+    let sums = get(&release.checksums_url)?;
+    let exe = get(&release.download_url)?;
+    verify_checksum(&exe, &String::from_utf8_lossy(&sums))?;
+    std::fs::write(dest, exe).map_err(|e| format!("ファイルの保存に失敗: {}", e))
 }
 
 /// 更新後の exe に渡す引数。次に更新前のプロセス ID が続く
@@ -256,12 +293,96 @@ mod tests {
         let release = parse_release_json(body).unwrap();
         assert_eq!(release.version, "v0.13.0");
         assert_eq!(release.download_url, "https://example.com/voxtype.exe");
+        assert_eq!(release.checksums_url, "https://example.com/SHA256SUMS");
     }
 
     #[test]
     fn parse_release_json_errors_when_asset_missing() {
         let body = r#"{"tag_name": "v0.13.0", "assets": []}"#;
         assert!(parse_release_json(body).is_err());
+    }
+
+    #[test]
+    fn parse_release_json_errors_when_checksums_missing() {
+        let body = r#"{"tag_name": "v0.13.0", "assets": [
+            {"name": "voxtype.exe", "browser_download_url": "https://example.com/voxtype.exe"}
+        ]}"#;
+        assert!(parse_release_json(body).is_err());
+    }
+
+    /// `printf abc | sha256sum`
+    const ABC_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    #[test]
+    fn verify_checksum_accepts_only_matching_exe() {
+        let sums = format!(
+            "{}  other.exe\n{}  voxtype.exe\n",
+            "0".repeat(64),
+            ABC_SHA256
+        );
+        assert!(verify_checksum(b"abc", &sums).is_ok());
+        assert!(verify_checksum(b"abd", &sums).is_err());
+        let upper = format!("{} *voxtype.exe\r\n", ABC_SHA256.to_uppercase());
+        assert!(verify_checksum(b"abc", &upper).is_ok());
+    }
+
+    #[test]
+    fn verify_checksum_rejects_sums_without_usable_entry() {
+        assert!(verify_checksum(b"abc", "").is_err());
+        assert!(verify_checksum(b"abc", &format!("{}  other.exe", ABC_SHA256)).is_err());
+        assert!(verify_checksum(b"abc", "ba78  voxtype.exe").is_err());
+    }
+
+    /// `/voxtype.exe` と `/SHA256SUMS` を 1 回ずつ返すローカルの HTTP サーバー
+    fn serve_release(exe: &'static str, sums: String) -> ReleaseInfo {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                let mut stream = stream.unwrap();
+                let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+                let request = lines.next().unwrap().unwrap();
+                while !lines.next().unwrap().unwrap().is_empty() {}
+                let body = if request.contains("/SHA256SUMS") {
+                    sums.as_str()
+                } else {
+                    exe
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
+            }
+        });
+        ReleaseInfo {
+            version: "v9.9.9".to_string(),
+            download_url: format!("{}/voxtype.exe", base),
+            checksums_url: format!("{}/SHA256SUMS", base),
+        }
+    }
+
+    #[test]
+    fn download_exe_saves_verified_exe() {
+        let dir = temp_dir("download-ok");
+        let dest = dir.join("voxtype.exe.update");
+        let release = serve_release("abc", format!("{}  voxtype.exe\n", ABC_SHA256));
+        download_exe(&release, &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"abc");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn download_exe_does_not_save_tampered_exe() {
+        let dir = temp_dir("download-bad");
+        let dest = dir.join("voxtype.exe.update");
+        let release = serve_release("tampered", format!("{}  voxtype.exe\n", ABC_SHA256));
+        assert!(download_exe(&release, &dest).is_err());
+        assert!(!dest.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

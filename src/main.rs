@@ -188,11 +188,13 @@ pub enum TranscriptionMessage {
 enum UpdateState {
     Idle,
     Checking,
-    Error,
+    CheckFailed,
     UpToDate,
     Available(ReleaseInfo),
     Downloading,
+    DownloadFailed,
     ReadyToRestart,
+    RestartFailed,
 }
 
 enum UpdateEvent {
@@ -206,11 +208,13 @@ fn update_button_label(state: &UpdateState) -> &str {
     match state {
         UpdateState::Idle => "最新版をチェック",
         UpdateState::Checking => "確認中",
-        UpdateState::Error => "確認に失敗しました (APIエラー)",
+        UpdateState::CheckFailed => "最新版の確認に失敗しました",
         UpdateState::UpToDate => "既に最新版です",
         UpdateState::Available(_) => "最新版があります",
         UpdateState::Downloading => "更新中...",
+        UpdateState::DownloadFailed => "ダウンロードに失敗しました",
         UpdateState::ReadyToRestart => "再起動しますか?",
+        UpdateState::RestartFailed => "更新の適用に失敗しました",
     }
 }
 
@@ -583,7 +587,7 @@ impl App {
                 }
                 UpdateEvent::Checked(Err(e)) => {
                     crate::log!("最新版の確認に失敗: {}", e);
-                    self.update_state = UpdateState::Error;
+                    self.update_state = UpdateState::CheckFailed;
                 }
                 UpdateEvent::Downloaded(Ok(path)) => {
                     self.update_download_path = Some(path);
@@ -591,7 +595,7 @@ impl App {
                 }
                 UpdateEvent::Downloaded(Err(e)) => {
                     crate::log!("更新のダウンロードに失敗: {}", e);
-                    self.update_state = UpdateState::Error;
+                    self.update_state = UpdateState::DownloadFailed;
                 }
             }
         }
@@ -698,7 +702,11 @@ impl App {
     /// 「再チェック」「ダウンロード開始」「再起動」のどれかに分岐する
     fn on_update_button_clicked(&mut self) {
         match &self.update_state {
-            UpdateState::Idle | UpdateState::Error | UpdateState::UpToDate => {
+            UpdateState::Idle
+            | UpdateState::UpToDate
+            | UpdateState::CheckFailed
+            | UpdateState::DownloadFailed
+            | UpdateState::RestartFailed => {
                 self.start_check_update();
             }
             UpdateState::Checking | UpdateState::Downloading => {}
@@ -735,7 +743,7 @@ impl App {
                 let current_exe = std::env::current_exe()
                     .map_err(|e| format!("実行ファイルの場所が分かりません: {}", e))?;
                 let dest = current_exe.with_file_name("voxtype.exe.update");
-                updater::download_exe(&release.download_url, &dest)?;
+                updater::download_exe(&release, &dest)?;
                 Ok(dest)
             })();
             let _ = tx.send(UpdateEvent::Downloaded(result));
@@ -751,13 +759,13 @@ impl App {
             Ok(p) => p,
             Err(e) => {
                 crate::log!("実行ファイルの場所が分かりません: {}", e);
-                self.update_state = UpdateState::Error;
+                self.update_state = UpdateState::RestartFailed;
                 return;
             }
         };
         if let Err(e) = updater::apply_update_and_restart(&current_exe, &new_exe) {
             crate::log!("自己アップデートの適用に失敗: {}", e);
-            self.update_state = UpdateState::Error;
+            self.update_state = UpdateState::RestartFailed;
             return;
         }
         std::process::exit(0);
