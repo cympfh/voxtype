@@ -594,6 +594,7 @@ impl App {
 
         match recorder.start_recording(device_name, chunk_tx) {
             Ok(_) => {
+                integrations::sound::play_start();
                 let sample_rate = recorder.get_sample_rate();
                 self.audio_recorder = Some(recorder);
 
@@ -616,6 +617,7 @@ impl App {
         if let Some(mut recorder) = self.audio_recorder.take() {
             recorder.stop_recording();
         }
+        integrations::sound::play_stop();
         self.status_message = if self.is_transcribing {
             "Transcribing...".to_string()
         } else {
