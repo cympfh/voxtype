@@ -81,11 +81,19 @@ pub fn draw(
             let width = full.width() - PAD * 2.0;
 
             // 見出し。右上の小さなボタンで SteamVR のキー割り当て画面を VR の中に開く
-            let bind_rect = header(
+            let (effort_rect, bind_rect) = header(
                 ui,
                 snapshot,
                 Rect::from_min_size(pos2(left, y), vec2(width, 40.0)),
             );
+            let effort_label = format!("思考 {}", snapshot.question_reasoning_effort.as_str());
+            if small_button(ui, "cycle_question_effort", effort_rect, &effort_label) {
+                clicked.push(OverlayAction::CycleQuestionReasoningEffort);
+            }
+            targets.push(HitTarget {
+                action: OverlayAction::CycleQuestionReasoningEffort,
+                rect: effort_rect,
+            });
             if small_button(ui, "open_binding_ui", bind_rect, "キー割り当て") {
                 clicked.push(OverlayAction::OpenBindingUi);
             }
@@ -184,8 +192,8 @@ pub fn draw(
     (clicked, targets)
 }
 
-/// 見出しを描き、録音中の表示のすぐ左に置く小さなボタンの場所を返す。
-fn header(ui: &egui::Ui, snapshot: &OverlaySnapshot, rect: Rect) -> Rect {
+/// 見出しを描き、思考レベルのボタンとキー割り当てボタンの場所を返す。
+fn header(ui: &egui::Ui, snapshot: &OverlaySnapshot, rect: Rect) -> (Rect, Rect) {
     let p = ui.painter();
     p.text(
         pos2(rect.left() + 2.0, rect.center().y),
@@ -218,7 +226,7 @@ fn header(ui: &egui::Ui, snapshot: &OverlaySnapshot, rect: Rect) -> Rect {
         galley,
         color::TEXT,
     );
-    let label_w = ui.fonts(|f| {
+    let bind_w = ui.fonts(|f| {
         f.layout_no_wrap(
             "キー割り当て".to_string(),
             FontId::proportional(14.0),
@@ -226,12 +234,22 @@ fn header(ui: &egui::Ui, snapshot: &OverlaySnapshot, rect: Rect) -> Rect {
         )
         .size()
         .x
-    });
-    let btn_w = label_w + 28.0;
-    Rect::from_center_size(
-        pos2(pill.left() - 8.0 - btn_w / 2.0, rect.center().y),
-        vec2(btn_w, 32.0),
-    )
+    }) + 28.0;
+    let bind = Rect::from_center_size(
+        pos2(pill.left() - 8.0 - bind_w / 2.0, rect.center().y),
+        vec2(bind_w, 32.0),
+    );
+    let effort_label = format!("思考 {}", snapshot.question_reasoning_effort.as_str());
+    let effort_w = ui.fonts(|f| {
+        f.layout_no_wrap(effort_label, FontId::proportional(14.0), color::TEXT)
+            .size()
+            .x
+    }) + 28.0;
+    let effort = Rect::from_center_size(
+        pos2(bind.left() - 8.0 - effort_w / 2.0, rect.center().y),
+        vec2(effort_w, 32.0),
+    );
+    (effort, bind)
 }
 
 /// 見出しに置く控えめなボタン(枠線だけ)。押されたら true。
@@ -637,6 +655,7 @@ mod tests {
                 AvatarButtonView::default(),
             ],
             photo_label: String::new(),
+            question_reasoning_effort: crate::config::QuestionReasoningEffort::Medium,
         }
     }
 
@@ -671,8 +690,8 @@ mod tests {
         setup_style(&ctx);
         let s = snapshot();
         let (_, targets) = frame(&ctx, &s, vec![]);
-        // キー割り当て、A/B/X(Y は未設定)、Start/Stop、QvPen、スイッチ 8 つ
-        assert_eq!(targets.len(), 14);
+        // 思考レベル、キー割り当て、A/B/X(Y は未設定)、Start/Stop、QvPen、スイッチ 8 つ
+        assert_eq!(targets.len(), 15);
         for t in &targets {
             let (clicked, _) = frame(&ctx, &s, click(t.rect.center()));
             assert_eq!(clicked, vec![t.action], "{:?} を押したとき", t.action);
@@ -693,7 +712,10 @@ mod tests {
                 a.action
             );
             // 見出しの小さなボタンだけは 32 まで許す
-            let min_h = if a.action == OverlayAction::OpenBindingUi {
+            let min_h = if matches!(
+                a.action,
+                OverlayAction::OpenBindingUi | OverlayAction::CycleQuestionReasoningEffort
+            ) {
                 32.0
             } else {
                 44.0
@@ -720,8 +742,12 @@ mod tests {
         let s = snapshot();
         let (_, targets) = frame(&ctx, &s, vec![]);
         let fields: Vec<OverlayAction> = overlay_fields(&s).iter().map(|f| f.action).collect();
-        assert_eq!(targets[0].action, OverlayAction::OpenBindingUi);
-        let switches: Vec<OverlayAction> = targets[6..14].iter().map(|t| t.action).collect();
+        assert_eq!(
+            targets[0].action,
+            OverlayAction::CycleQuestionReasoningEffort
+        );
+        assert_eq!(targets[1].action, OverlayAction::OpenBindingUi);
+        let switches: Vec<OverlayAction> = targets[7..15].iter().map(|t| t.action).collect();
         assert_eq!(switches, fields);
     }
 
@@ -733,12 +759,23 @@ mod tests {
             let mut s = snapshot();
             s.is_recording = rec;
             let (_, targets) = frame(&ctx, &s, vec![]);
-            let open = targets[0].rect;
-            let rec_btn = targets[4].rect;
+            let effort = targets[0].rect;
+            let open = targets[1].rect;
+            let rec_btn = targets[5].rect;
             assert!(open.bottom() < rec_btn.top(), "見出しの行に無い");
+            assert!(
+                effort.bottom() < rec_btn.top(),
+                "思考ボタンが見出しの行に無い"
+            );
             assert!(open.right() < LOGICAL_W - 20.0 - 60.0, "状態表示と重なる");
+            assert!(
+                effort.right() <= open.left(),
+                "思考ボタンがキー割り当てと重なる"
+            );
+            assert!(effort.left() > 20.0 + 180.0, "見出しの文字と重なる");
             assert!(open.left() > 20.0 + 200.0, "見出しの文字と重なる");
             assert!(open.width() < 160.0, "小さなボタンになっていない");
+            assert!(effort.width() < 160.0, "思考ボタンが大きすぎる");
         }
     }
 
@@ -773,7 +810,7 @@ mod tests {
                     .rect
             })
             .collect();
-        let header_bottom = targets[0].rect.bottom();
+        let header_bottom = targets[0].rect.bottom().max(targets[1].rect.bottom());
         for (i, r) in av.iter().enumerate() {
             assert_eq!(r.right(), LOGICAL_W - 20.0, "右端に揃っていない");
             assert!(r.top() > header_bottom, "見出しと重なる");
@@ -965,7 +1002,7 @@ mod tests {
         setup_style(&ctx);
         let s = long_snapshot();
         let (_, targets) = frame(&ctx, &s, vec![]);
-        assert_eq!(targets.len(), 14);
+        assert_eq!(targets.len(), 15);
         for t in &targets {
             let c = t.rect.center();
             let clicked = jittery_click(&ctx, &s, c, &[vec2(4.0, -3.0)], c + vec2(3.0, 3.0), 0.3);
@@ -991,6 +1028,26 @@ mod tests {
         );
         assert_eq!(overlay_fields(&s).len(), 8);
         assert!(overlay_fields(&s).iter().all(|f| f.label != "写真質問"));
+    }
+
+    #[test]
+    fn question_effort_cycle_button_is_reachable() {
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let mut s = snapshot();
+        s.mode = crate::config::Mode::Question;
+        s.question_reasoning_effort = crate::config::QuestionReasoningEffort::Low;
+        let (_, targets) = frame(&ctx, &s, vec![]);
+        let effort = targets
+            .iter()
+            .find(|t| t.action == OverlayAction::CycleQuestionReasoningEffort)
+            .expect("思考レベルのボタン");
+        let (clicked, _) = frame(&ctx, &s, click(effort.rect.center()));
+        assert_eq!(clicked, vec![OverlayAction::CycleQuestionReasoningEffort]);
+        assert_eq!(
+            s.question_reasoning_effort.cycle(),
+            crate::config::QuestionReasoningEffort::Medium
+        );
     }
 
     #[test]
