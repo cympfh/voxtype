@@ -7,6 +7,10 @@ use crate::config::{Config, Mode, QuestionReasoningEffort};
 /// デスクトップ GUI 側の Config から VR オーバーレイ描画スレッドへ送るスナップショット。
 #[derive(Debug, Clone, PartialEq)]
 pub struct OverlaySnapshot {
+    /// プリセットの一覧(並びは設定どおり)
+    pub presets: Vec<PresetView>,
+    /// 選択中のプリセットの id。下の送り先と加工はこのプリセットの中身
+    pub active_preset_id: u32,
     pub clipboard_enabled: bool,
     pub auto_input_enabled: bool,
     pub auto_input_send_enter: bool,
@@ -25,6 +29,13 @@ pub struct OverlaySnapshot {
     pub photo_label: String,
     /// 質問モードの思考レベル
     pub question_reasoning_effort: QuestionReasoningEffort,
+}
+
+/// VR に出すプリセットのタブ 1 つ分
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresetView {
+    pub id: u32,
+    pub name: String,
 }
 
 /// VR に出す A/B/X/Y ボタン1つ分。押せない(未設定)ボタンは薄く出す
@@ -50,6 +61,15 @@ impl OverlaySnapshot {
         avatar_states: &crate::avatar_buttons::ToggleStates,
     ) -> Self {
         Self {
+            presets: config
+                .presets
+                .iter()
+                .map(|p| PresetView {
+                    id: p.id,
+                    name: p.name.clone(),
+                })
+                .collect(),
+            active_preset_id: config.active_preset_id,
             clipboard_enabled: config.clipboard_enabled,
             auto_input_enabled: config.auto_input_enabled,
             auto_input_send_enter: config.auto_input_send_enter,
@@ -155,9 +175,14 @@ pub enum OverlayAction {
     /// 加工モードを切り替える(エコー/翻訳/質問)
     SetMode(Mode),
     CallQvPen,
+    /// プリセットのタブを押した
+    SelectPreset(u32),
+    /// パネルの Start/Stop。選択中のプリセットで録音する
     ToggleRecording,
-    /// 録音していなければ開始する(SteamVR のボタン割り当て「録音を開始」)
-    StartRecording,
+    /// SteamVR のボタン割り当て「録音の開始/停止」。SteamVR 用のプリセットで録音する
+    ToggleRecordingByKey,
+    /// SteamVR のボタン割り当て「録音を開始」。録音していなければ SteamVR 用のプリセットで始める
+    StartRecordingByKey,
     /// オーバーレイの「割り当てを変える」ボタン。オーバーレイのスレッドが自分で処理し、App には送らない
     OpenBindingUi,
     /// 右端の A/B/X/Y ボタン(0〜3)を押した
@@ -172,8 +197,8 @@ impl OverlayAction {
     pub fn from_input(action: super::input_manifest::InputAction) -> Self {
         use super::input_manifest::InputAction;
         match action {
-            InputAction::StartRecording => OverlayAction::StartRecording,
-            InputAction::ToggleRecording => OverlayAction::ToggleRecording,
+            InputAction::StartRecording => OverlayAction::StartRecordingByKey,
+            InputAction::ToggleRecording => OverlayAction::ToggleRecordingByKey,
             InputAction::CallQvPen => OverlayAction::CallQvPen,
         }
     }
@@ -229,11 +254,11 @@ mod tests {
         use crate::steamvr::input_manifest::InputAction;
         assert_eq!(
             OverlayAction::from_input(InputAction::StartRecording),
-            OverlayAction::StartRecording
+            OverlayAction::StartRecordingByKey
         );
         assert_eq!(
             OverlayAction::from_input(InputAction::ToggleRecording),
-            OverlayAction::ToggleRecording
+            OverlayAction::ToggleRecordingByKey
         );
         assert_eq!(
             OverlayAction::from_input(InputAction::CallQvPen),
@@ -261,6 +286,14 @@ mod tests {
             &Default::default(),
         );
 
+        assert_eq!(
+            snapshot.presets,
+            vec![PresetView {
+                id: config.presets[0].id,
+                name: config.presets[0].name.clone(),
+            }]
+        );
+        assert_eq!(snapshot.active_preset_id, config.active_preset_id);
         assert_eq!(snapshot.clipboard_enabled, config.clipboard_enabled);
         assert_eq!(snapshot.auto_input_enabled, config.auto_input_enabled);
         assert_eq!(snapshot.auto_input_send_enter, config.auto_input_send_enter);
@@ -287,6 +320,8 @@ mod tests {
 
     fn all_false_snapshot() -> OverlaySnapshot {
         OverlaySnapshot {
+            presets: Vec::new(),
+            active_preset_id: 0,
             clipboard_enabled: false,
             auto_input_enabled: false,
             auto_input_send_enter: false,
