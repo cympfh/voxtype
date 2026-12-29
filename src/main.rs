@@ -266,6 +266,8 @@ struct App {
     /// 今の(または最後の)録音を始めたときのプリセットの id。
     /// 録音中に選択を切り替えても、その録音の加工と送り先は変えない
     recording_preset_id: u32,
+    /// 無音で自動停止した時刻
+    auto_stopped_at: Option<Instant>,
     /// 加工中・出力中の発話
     job: OutputJob,
     /// 編集ページで開いているプリセット。None なら新規
@@ -340,6 +342,7 @@ impl App {
             hotkey_manager: None,
             registered_hotkeys: Vec::new(),
             recording_preset_id,
+            auto_stopped_at: None,
             job,
             editing_preset: None,
             calibration: None,
@@ -549,8 +552,21 @@ impl App {
         self.on_start_recording();
     }
 
+    /// 今の操作は「止めるつもりが、自動停止に先を越された」ものか。
+    /// そのまま録音を始めると、認識中の発話が捨てられる
+    fn is_late_stop(&self) -> bool {
+        let late = !self.is_recording && within_late_stop(self.auto_stopped_at, Instant::now());
+        if late {
+            crate::log!("自動停止の直後なので、録音の開始/停止の操作を無視した");
+        }
+        late
+    }
+
     /// 録音の開始/停止をトグルする(録音ボタンとショートカットの共通処理)
     fn toggle_recording(&mut self, window: &MainWindow) {
+        if self.is_late_stop() {
+            return;
+        }
         if self.is_recording {
             self.is_recording = false;
             self.on_stop_recording();
@@ -563,6 +579,9 @@ impl App {
 
     /// ショートカットキー。録音中ならどのキーでも止め、そうでなければそのキーのプリセットで始める
     fn on_shortcut(&mut self, preset_id: u32, window: &MainWindow) {
+        if self.is_late_stop() {
+            return;
+        }
         if !self.is_recording {
             self.select_preset(preset_id);
             self.persist_and_push(window);
@@ -717,6 +736,7 @@ impl App {
             && recorder.is_silent(self.config.silence_duration_secs)
         {
             self.is_recording = false;
+            self.auto_stopped_at = Some(Instant::now());
             self.on_stop_recording();
             self.push_steamvr_snapshot();
         }
@@ -1195,7 +1215,7 @@ impl App {
                 if self.is_recording {
                     self.is_recording = false;
                     self.on_stop_recording();
-                } else {
+                } else if !self.is_late_stop() {
                     if action == OverlayAction::ToggleRecordingByKey {
                         self.select_preset(self.config.steamvr_preset_id);
                     }
@@ -1746,6 +1766,13 @@ fn wire_callbacks(window: &MainWindow, app: &Rc<RefCell<App>>) {
     }
 }
 
+/// 自動停止からこの時間は、開始/停止の操作で新しい録音を始めない
+const LATE_STOP_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
+
+fn within_late_stop(auto_stopped_at: Option<Instant>, now: Instant) -> bool {
+    auto_stopped_at.is_some_and(|t| now.saturating_duration_since(t) < LATE_STOP_WINDOW)
+}
+
 fn preset_names(config: &Config) -> slint::ModelRc<slint::SharedString> {
     let names: Vec<slint::SharedString> = config
         .presets
@@ -1934,6 +1961,19 @@ mod shortcut_tests {
         // 書き方が違っても同じキーなら重複
         let err = check_preset_edit(&presets, Some(vr), "VR", "ctrl+f9").unwrap_err();
         assert!(err.contains("「PC」"), "{err}");
+    }
+
+    #[test]
+    fn test_toggle_right_after_auto_stop_is_a_late_stop() {
+        use super::within_late_stop;
+        use std::time::{Duration, Instant};
+        let stopped = Instant::now();
+        let after = |ms| stopped + Duration::from_millis(ms);
+        // 実際にあった例: 自動停止の 0.1 秒後に押した
+        assert!(within_late_stop(Some(stopped), after(104)));
+        assert!(within_late_stop(Some(stopped), after(999)));
+        assert!(!within_late_stop(Some(stopped), after(1000)));
+        assert!(!within_late_stop(None, after(0)));
     }
 
     #[test]

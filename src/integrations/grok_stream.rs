@@ -198,6 +198,15 @@ pub fn format_elapsed_secs(elapsed_secs: f64) -> String {
     format!("+{:.1}s", elapsed_secs.max(0.0))
 }
 
+/// 文章やコードの断片、出典の注釈か。1 回の回答で数百件来るのでログには残さない
+/// (まとまった内容は、続く `*.done` のイベントで残る)
+pub fn is_fragment_event(event: &Value) -> bool {
+    event
+        .get("type")
+        .and_then(|v| v.as_str())
+        .is_some_and(|t| t.ends_with(".delta") || t.ends_with(".annotation.added"))
+}
+
 /// SSE 1 件を voxtype.log 向けの短い 1 行にする。巨大 JSON や画像は載せない
 pub fn format_sse_log_line(elapsed_secs: f64, event: &Value) -> String {
     let typ = event
@@ -1107,5 +1116,31 @@ mod tests {
             tracker.on_event(&v).as_deref(),
             Some("💭 東京の今日の天気を調べ、日本語で一言で答える。")
         );
+    }
+
+    #[test]
+    fn test_fragment_events_are_left_out_of_the_log() {
+        let is_fragment = |t: &str| is_fragment_event(&serde_json::json!({ "type": t }));
+        for t in [
+            "response.output_text.delta",
+            "response.reasoning_summary_text.delta",
+            "response.code_interpreter_call_code.delta",
+            "response.output_text.annotation.added",
+        ] {
+            assert!(is_fragment(t), "{t}");
+        }
+        for t in [
+            "response.created",
+            "response.output_item.added",
+            "response.web_search_call.searching",
+            "response.reasoning_summary_part.done",
+            "response.output_text.done",
+            "response.completed",
+            "response.failed",
+            "response.incomplete",
+        ] {
+            assert!(!is_fragment(t), "{t}");
+        }
+        assert!(!is_fragment_event(&serde_json::json!({})));
     }
 }
