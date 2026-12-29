@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-29
+
 ### Added
 
 - プリセット。送り先・校正・モード・翻訳先言語・思考レベルの組み合わせに名前を付けて複数作り、ショートカットキーごと、SteamVR の録音ボタン用に使い分けられる。メイン画面と SteamVR オーバーレイのどちらでも選択でき、「「VR」の送り先」のように、どのプリセットの中身を変えているかを見出しに出す
