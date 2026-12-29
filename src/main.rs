@@ -13,7 +13,7 @@ slint::include_modules!();
 use audio::AudioRecorder;
 use audio::speech_to_text::SpeechToTextClient;
 use avatar_buttons::{AvatarButton, ParamType, ToggleStates};
-use config::{Config, Mode, QuestionReasoningEffort};
+use config::{Config, Mode, Preset, QuestionReasoningEffort};
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use integrations::updater::ReleaseInfo;
@@ -203,6 +203,14 @@ enum UpdateEvent {
     Downloaded(Result<std::path::PathBuf, String>),
 }
 
+/// 認識が終わった 1 回分の発話。加工している間にプリセットを切り替えたり
+/// 次の録音を始めたりしても、送り先と元の文が入れ替わらないように控えておく
+struct OutputJob {
+    preset: Preset,
+    /// 認識結果。加工に失敗したらこれをそのまま出す
+    source: String,
+}
+
 /// UpdateState → ボタンのラベル
 fn update_button_label(state: &UpdateState) -> &str {
     match state {
@@ -252,7 +260,16 @@ struct App {
 
     /// 録音開始/停止のグローバルショートカット
     hotkey_manager: Option<GlobalHotKeyManager>,
-    registered_hotkey: Option<HotKey>,
+    /// 登録できたショートカットキーと、それが呼ぶプリセットの id
+    registered_hotkeys: Vec<(HotKey, u32)>,
+
+    /// 今の(または最後の)録音を始めたときのプリセットの id。
+    /// 録音中に選択を切り替えても、その録音の加工と送り先は変えない
+    recording_preset_id: u32,
+    /// 加工中・出力中の発話
+    job: OutputJob,
+    /// 編集ページで開いているプリセット。None なら新規
+    editing_preset: Option<u32>,
 
     /// 実行中の自動キャリブレーション
     calibration: Option<Calibration>,
@@ -295,6 +312,11 @@ impl App {
             config.steamvr_overlay_width_m,
         );
 
+        let recording_preset_id = config.active_preset_id;
+        let job = OutputJob {
+            preset: config.active_preset(),
+            source: String::new(),
+        };
         let mut app = Self {
             config,
             is_recording: false,
@@ -316,7 +338,10 @@ impl App {
             selected_device_index,
             ui_config_dirty: false,
             hotkey_manager: None,
-            registered_hotkey: None,
+            registered_hotkeys: Vec::new(),
+            recording_preset_id,
+            job,
+            editing_preset: None,
             calibration: None,
             desktop: tray::DesktopState::Shown,
             tray: None,
@@ -328,7 +353,7 @@ impl App {
             update_receiver: None,
             update_download_path: None,
         };
-        app.register_shortcut();
+        app.register_shortcuts();
         app
     }
 
@@ -461,14 +486,22 @@ impl App {
         }
     }
 
-    /// config.shortcut_key をグローバルショートカットとして登録し直す。空なら解除のみ
-    fn register_shortcut(&mut self) {
-        if let (Some(manager), Some(hotkey)) = (&self.hotkey_manager, &self.registered_hotkey) {
-            let _ = manager.unregister(*hotkey);
+    /// 各プリセットのショートカットキーを登録し直す。登録できなかったら画面に出す
+    fn register_shortcuts(&mut self) {
+        if let Some(manager) = &self.hotkey_manager {
+            for (hotkey, _) in &self.registered_hotkeys {
+                let _ = manager.unregister(*hotkey);
+            }
         }
-        self.registered_hotkey = None;
-        let key = self.config.shortcut_key.trim();
-        if key.is_empty() {
+        self.registered_hotkeys.clear();
+        let wanted: Vec<(u32, String)> = self
+            .config
+            .presets
+            .iter()
+            .map(|p| (p.id, p.shortcut_key.trim().to_string()))
+            .filter(|(_, key)| !key.is_empty())
+            .collect();
+        if wanted.is_empty() {
             return;
         }
         if self.hotkey_manager.is_none() {
@@ -481,13 +514,39 @@ impl App {
             }
         }
         let manager = self.hotkey_manager.as_ref().unwrap();
-        match HotKey::from_str(key) {
-            Ok(hotkey) => match manager.register(hotkey) {
-                Ok(()) => self.registered_hotkey = Some(hotkey),
-                Err(e) => crate::log!("ショートカット {} の登録に失敗: {}", key, e),
-            },
-            Err(e) => crate::log!("ショートカット {} の解析に失敗: {}", key, e),
+        let mut failed: Vec<String> = Vec::new();
+        for (id, key) in wanted {
+            let result = HotKey::from_str(&key)
+                .map_err(|e| e.to_string())
+                .and_then(|h| manager.register(h).map(|_| h).map_err(|e| e.to_string()));
+            match result {
+                Ok(hotkey) => self.registered_hotkeys.push((hotkey, id)),
+                Err(e) => {
+                    crate::log!("ショートカット {} の登録に失敗: {}", key, e);
+                    failed.push(key);
+                }
+            }
         }
+        if !failed.is_empty() {
+            self.status_message = format!(
+                "⚠ ショートカットキー {} を登録できません(ほかで使用中の可能性)",
+                failed.join(", ")
+            );
+        }
+    }
+
+    /// プリセットを切り替える。保存と画面への反映は呼び出し側でする
+    fn select_preset(&mut self, id: u32) {
+        if self.config.active_preset_id != id && self.config.select_preset(id) {
+            self.invalidate_photo_label();
+        }
+    }
+
+    /// 録音を始める。加工と送り先は、このときの選択中のプリセットに固定する
+    fn begin_recording(&mut self) {
+        self.recording_preset_id = self.config.active_preset_id;
+        self.is_recording = true;
+        self.on_start_recording();
     }
 
     /// 録音の開始/停止をトグルする(録音ボタンとショートカットの共通処理)
@@ -496,28 +555,39 @@ impl App {
             self.is_recording = false;
             self.on_stop_recording();
         } else {
-            self.is_recording = true;
-            self.on_start_recording();
+            self.begin_recording();
         }
         self.push_steamvr_snapshot();
         self.sync_display_to_ui(window);
+    }
+
+    /// ショートカットキー。録音中ならどのキーでも止め、そうでなければそのキーのプリセットで始める
+    fn on_shortcut(&mut self, preset_id: u32, window: &MainWindow) {
+        if !self.is_recording {
+            self.select_preset(preset_id);
+            self.persist_and_push(window);
+        }
+        self.toggle_recording(window);
     }
 
     /// 50ms ごとに呼ばれる。チャネルの回収・無音の自動停止・UI への反映をまとめてやる
     fn tick(&mut self, window: &MainWindow) {
         // グローバルショートカットのイベントを回収
         {
-            let mut toggle = false;
+            let mut pressed = None;
             while let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
                 if event.state == HotKeyState::Pressed
-                    && self.registered_hotkey.map(|h| h.id()) == Some(event.id)
+                    && let Some((_, id)) = self
+                        .registered_hotkeys
+                        .iter()
+                        .find(|(h, _)| h.id() == event.id)
                 {
-                    toggle = true;
+                    pressed = Some(*id);
                 }
             }
-            if toggle {
-                crate::log!("ショートカットキーで録音をトグル");
-                self.toggle_recording(window);
+            if let Some(id) = pressed {
+                crate::log!("ショートカットキーで録音をトグル (プリセット {})", id);
+                self.on_shortcut(id, window);
             }
         }
 
@@ -562,7 +632,7 @@ impl App {
                     crate::log!("Grok error: {}", e);
                     self.status_message = format!("Grok の処理に失敗: {}", e);
                     // 失敗したときは認識結果をそのまま出力する
-                    let raw = self.transcribed_text.clone();
+                    let raw = self.job.source.clone();
                     self.processed_output = raw.clone();
                     self.dispatch_output(&raw);
                 }
@@ -659,7 +729,10 @@ impl App {
     }
 
     fn on_start_recording(&mut self) {
-        self.status_message = "録音中... 話してください".to_string();
+        self.status_message = format!(
+            "録音中「{}」... 話してください",
+            self.config.active_preset().name
+        );
 
         let mut recorder = AudioRecorder::new(self.config.silence_threshold);
         let (chunk_tx, chunk_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<f32>>();
@@ -854,11 +927,6 @@ impl App {
         self.tokio_runtime = Some(rt);
     }
 
-    /// 加工が必要か
-    fn needs_llm(&self) -> bool {
-        self.config.proofread_enabled || self.config.mode != Mode::Echo
-    }
-
     fn on_transcription_success(&mut self) {
         let text = self.transcribed_text.clone();
         self.status_message = "認識完了".to_string();
@@ -868,7 +936,13 @@ impl App {
             rt.shutdown_background();
         }
 
-        if text.is_empty() || !self.needs_llm() {
+        let preset = self.config.preset_now(self.recording_preset_id);
+        self.job = OutputJob {
+            preset: preset.clone(),
+            source: text.clone(),
+        };
+
+        if text.is_empty() || !preset.needs_llm() {
             self.processed_output = text.clone();
             self.dispatch_output(&text);
         } else if self.config.xai_api_key.is_empty() {
@@ -878,19 +952,21 @@ impl App {
             self.dispatch_output(&text);
         } else {
             let api_key = self.config.xai_api_key.clone();
-            let mode = self.config.mode;
-            let proofread = self.config.proofread_enabled;
-            let target_lang = self.config.translate_target_lang();
+            let mode = preset.mode;
+            let proofread = preset.proofread_enabled;
+            let target_lang = self
+                .config
+                .translate_target_lang(&preset.translate_lang_selected);
             let translate_model = self.config.translate_model;
             let translate_format = self.config.translate_format.clone();
             let question_format = self.config.question_format.clone();
             let photo_dir = self.config.vrchat_photo_dir.clone();
             let photo_recent_secs = self.config.vrchat_photo_recent_secs;
-            let question_effort = self.config.question_reasoning_effort;
+            let question_effort = preset.question_reasoning_effort;
             let raw = text;
             // 翻訳・質問モードでは結果を待たず、まずソースを VRChat へ送る。
             // 結果が来たらフォーマット済みの文でもう一度送り直す(chatbox は上書き表示)
-            if self.config.vrchat_enabled && mode != Mode::Echo {
+            if preset.vrchat_enabled && mode != Mode::Echo {
                 let pending_format = match mode {
                     Mode::Translate => &self.config.translate_pending_format,
                     _ => &self.config.question_pending_format,
@@ -963,7 +1039,7 @@ impl App {
             } else {
                 self.progress_receiver = None;
             }
-            self.status_message = match self.config.mode {
+            self.status_message = match mode {
                 Mode::Echo => "校正中...".to_string(),
                 Mode::Translate => "翻訳中...".to_string(),
                 Mode::Question => "質問中...".to_string(),
@@ -976,14 +1052,14 @@ impl App {
     fn apply_question_progress(&mut self, msg: &str) {
         self.status_message = msg.to_string();
         self.processed_output = msg.to_string();
-        if self.config.vrchat_enabled {
+        if self.job.preset.vrchat_enabled {
             self.pending_vrchat_progress = Some(msg.to_string());
         }
     }
 
     /// 進捗を VRChat チャットボックスへ送る。通知音なし、2 秒間隔、同一文は再送しない
     fn flush_vrchat_progress(&mut self) {
-        if !self.config.vrchat_enabled {
+        if !self.job.preset.vrchat_enabled {
             self.pending_vrchat_progress = None;
             return;
         }
@@ -1000,27 +1076,25 @@ impl App {
         }
     }
 
-    /// 出力先へ送る(クリップボード / アクティブウィンドウ / VRChat)
+    /// その発話のプリセットの送り先へ送る(クリップボード / アクティブウィンドウ / VRChat)
     fn dispatch_output(&self, text: &str) {
         if text.is_empty() {
             return;
         }
-        if self.config.clipboard_enabled
+        let preset = &self.job.preset;
+        if preset.clipboard_enabled
             && let Ok(mut clipboard) = arboard::Clipboard::new()
         {
             let _ = clipboard.set_text(text);
         }
-        if self.config.vrchat_enabled {
+        if preset.vrchat_enabled {
             let client = vrchat::VRChatClient::new();
             if let Err(e) = client.send_message(text) {
                 crate::log!("VRChat OSC error: {}", e);
             }
         }
-        if self.config.auto_input_enabled {
-            let result = match (
-                self.config.clipboard_enabled,
-                self.config.auto_input_send_enter,
-            ) {
+        if preset.auto_input_enabled {
+            let result = match (preset.clipboard_enabled, preset.auto_input_send_enter) {
                 (true, true) => auto_input::send_ctrl_v_with_enter(),
                 (true, false) => auto_input::send_ctrl_v(),
                 (false, true) => auto_input::type_text_with_enter(text),
@@ -1109,20 +1183,23 @@ impl App {
                     }
                 }
             }
-            OverlayAction::StartRecording => {
+            OverlayAction::SelectPreset(id) => self.select_preset(id),
+            OverlayAction::StartRecordingByKey => {
                 // 録音中・文字起こし中は何もしない
                 if !self.is_recording && !self.is_transcribing {
-                    self.is_recording = true;
-                    self.on_start_recording();
+                    self.select_preset(self.config.steamvr_preset_id);
+                    self.begin_recording();
                 }
             }
-            OverlayAction::ToggleRecording => {
+            OverlayAction::ToggleRecording | OverlayAction::ToggleRecordingByKey => {
                 if self.is_recording {
                     self.is_recording = false;
                     self.on_stop_recording();
                 } else {
-                    self.is_recording = true;
-                    self.on_start_recording();
+                    if action == OverlayAction::ToggleRecordingByKey {
+                        self.select_preset(self.config.steamvr_preset_id);
+                    }
+                    self.begin_recording();
                 }
             }
         }
@@ -1130,6 +1207,14 @@ impl App {
 
     /// Config → UI(送り先と加工のコントロール)。起動時と、オーバーレイで変わったときに呼ぶ
     fn sync_config_to_ui(&self, window: &MainWindow) {
+        // 一覧を入れてから位置を入れる(逆だと ComboBox が古い一覧の長さで丸める)
+        window.set_preset_names(preset_names(&self.config));
+        window.set_preset_index(self.config.active_preset_index() as i32);
+        let active = self.config.active_preset();
+        window.set_preset_triggers(
+            preset_triggers(&active, self.config.steamvr_preset_id == active.id).into(),
+        );
+        window.set_preset_name(active.name.into());
         window.set_clipboard_enabled(self.config.clipboard_enabled);
         window.set_auto_input_enabled(self.config.auto_input_enabled);
         window.set_send_enter_enabled(self.config.auto_input_send_enter);
@@ -1457,6 +1542,88 @@ fn wire_callbacks(window: &MainWindow, app: &Rc<RefCell<App>>) {
         });
     }
 
+    // プリセット
+    {
+        let app = app.clone();
+        let weak = window.as_weak();
+        window.on_select_preset(move |i| {
+            let Some(window) = weak.upgrade() else { return };
+            let mut app = app.borrow_mut();
+            let id = usize::try_from(i)
+                .ok()
+                .and_then(|i| app.config.presets.get(i))
+                .map(|p| p.id);
+            if let Some(id) = id {
+                app.select_preset(id);
+                app.persist_and_push(&window);
+            }
+        });
+    }
+    {
+        let app = app.clone();
+        let weak = window.as_weak();
+        window.on_open_preset_edit(move |is_new| {
+            let Some(window) = weak.upgrade() else { return };
+            let mut app = app.borrow_mut();
+            let active = app.config.active_preset();
+            app.editing_preset = (!is_new).then_some(active.id);
+            window.set_preset_edit_is_new(is_new);
+            if is_new {
+                window.set_preset_edit_name(
+                    format!("プリセット {}", app.config.presets.len() + 1).into(),
+                );
+                window.set_preset_edit_shortcut("".into());
+            } else {
+                window.set_preset_edit_name(active.name.into());
+                window.set_preset_edit_shortcut(active.shortcut_key.into());
+            }
+            window.set_preset_edit_error("".into());
+            window.set_preset_edit_confirm_delete(false);
+            window.set_preset_can_delete(!is_new && app.config.presets.len() > 1);
+            window.set_show_preset_edit(true);
+        });
+    }
+    {
+        let app = app.clone();
+        let weak = window.as_weak();
+        window.on_save_preset_edit(move || {
+            let Some(window) = weak.upgrade() else { return };
+            let mut app = app.borrow_mut();
+            let name = window.get_preset_edit_name().trim().to_string();
+            let key = window.get_preset_edit_shortcut().trim().to_string();
+            if let Err(e) = check_preset_edit(&app.config.presets, app.editing_preset, &name, &key)
+            {
+                window.set_preset_edit_error(e.into());
+                return;
+            }
+            match app.editing_preset {
+                Some(id) => app.config.edit_preset(id, &name, &key),
+                None => {
+                    app.config.add_preset(&name, &key);
+                }
+            }
+            app.register_shortcuts();
+            app.persist_and_push(&window);
+            window.set_show_preset_edit(false);
+        });
+    }
+    {
+        let app = app.clone();
+        let weak = window.as_weak();
+        window.on_delete_preset(move || {
+            let Some(window) = weak.upgrade() else { return };
+            let mut app = app.borrow_mut();
+            if let Some(id) = app.editing_preset
+                && app.config.delete_preset(id)
+            {
+                app.invalidate_photo_label();
+                app.register_shortcuts();
+                app.persist_and_push(&window);
+            }
+            window.set_show_preset_edit(false);
+        });
+    }
+
     // 設定ページ
     {
         let app = app.clone();
@@ -1483,10 +1650,13 @@ fn wire_callbacks(window: &MainWindow, app: &Rc<RefCell<App>>) {
             window.set_question_pending_format(app.config.question_pending_format.clone().into());
             window.set_translate_langs_text(app.config.translate_langs.join("/").into());
             window.set_translate_model_index(app.config.translate_model.index() as i32);
-            window.set_question_reasoning_effort_index(
-                app.config.question_reasoning_effort.index() as i32,
+            window.set_steamvr_preset_index(
+                app.config
+                    .presets
+                    .iter()
+                    .position(|p| p.id == app.config.steamvr_preset_id)
+                    .unwrap_or(0) as i32,
             );
-            window.set_shortcut_key(app.config.shortcut_key.clone().into());
             window.set_vrchat_photo_dir(app.config.vrchat_photo_dir.clone().into());
             window.set_vrchat_photo_recent_secs(
                 app.config.vrchat_photo_recent_secs.to_string().into(),
@@ -1525,9 +1695,10 @@ fn wire_callbacks(window: &MainWindow, app: &Rc<RefCell<App>>) {
             }
             app.config.translate_model =
                 crate::config::TranslateModel::from_index(window.get_translate_model_index());
-            app.config.question_reasoning_effort =
-                QuestionReasoningEffort::from_index(window.get_question_reasoning_effort_index());
-            app.config.shortcut_key = window.get_shortcut_key().trim().to_string();
+            let steamvr_index = window.get_steamvr_preset_index().max(0) as usize;
+            if let Some(id) = app.config.presets.get(steamvr_index).map(|p| p.id) {
+                app.config.steamvr_preset_id = id;
+            }
             let photo_dir = window.get_vrchat_photo_dir().trim().to_string();
             app.config.vrchat_photo_dir = if photo_dir.is_empty() {
                 crate::config::default_vrchat_photo_dir()
@@ -1538,7 +1709,6 @@ fn wire_callbacks(window: &MainWindow, app: &Rc<RefCell<App>>) {
                 &window.get_vrchat_photo_recent_secs(),
             );
             app.invalidate_photo_label();
-            app.register_shortcut();
             if let Err(e) = app.config.save() {
                 crate::log!("Failed to save config: {}", e);
             }
@@ -1574,6 +1744,63 @@ fn wire_callbacks(window: &MainWindow, app: &Rc<RefCell<App>>) {
             }
         });
     }
+}
+
+fn preset_names(config: &Config) -> slint::ModelRc<slint::SharedString> {
+    let names: Vec<slint::SharedString> = config
+        .presets
+        .iter()
+        .map(|p| p.name.as_str().into())
+        .collect();
+    slint::ModelRc::new(slint::VecModel::from(names))
+}
+
+/// 選択中のプリセットの呼び出し方。メイン画面に出す
+fn preset_triggers(preset: &Preset, by_steamvr: bool) -> String {
+    let mut triggers: Vec<&str> = Vec::new();
+    let key = preset.shortcut_key.trim();
+    if !key.is_empty() {
+        triggers.push(key);
+    }
+    if by_steamvr {
+        triggers.push("SteamVR の録音ボタン");
+    }
+    if triggers.is_empty() {
+        "呼び出しキーなし".to_string()
+    } else {
+        format!("呼び出し: {}", triggers.join(" / "))
+    }
+}
+
+/// 編集ページの入力を確かめる。`editing` は編集中のプリセット(新規なら None)
+fn check_preset_edit(
+    presets: &[Preset],
+    editing: Option<u32>,
+    name: &str,
+    shortcut_key: &str,
+) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("名前を入れてください".to_string());
+    }
+    let others = || presets.iter().filter(|p| Some(p.id) != editing);
+    if others().any(|p| p.name == name) {
+        return Err(format!("「{}」という名前はもうあります", name));
+    }
+    if shortcut_key.is_empty() {
+        return Ok(());
+    }
+    let hotkey = HotKey::from_str(shortcut_key)
+        .map_err(|_| format!("ショートカットキー {} を読み取れません", shortcut_key))?;
+    // "ctrl+f9" と "Ctrl+F9" のような書き方の違いも同じキーとみなす
+    if let Some(other) = others()
+        .find(|p| HotKey::from_str(p.shortcut_key.trim()).is_ok_and(|h| h.id() == hotkey.id()))
+    {
+        return Err(format!(
+            "ショートカットキー {} は「{}」で使っています",
+            shortcut_key, other.name
+        ));
+    }
+    Ok(())
 }
 
 /// 質問モード。最近の写真があれば付け、無ければテキストだけで聞く
@@ -1682,6 +1909,47 @@ mod shortcut_tests {
         assert!(HotKey::from_str("Ctrl+Shift+F9").is_ok());
         assert!(HotKey::from_str("ctrl+shift+r").is_ok());
         assert!(HotKey::from_str("not a key").is_err());
+    }
+
+    fn presets() -> Vec<crate::config::Preset> {
+        let mut config = crate::config::Config::default();
+        let pc = config.active_preset_id;
+        config.edit_preset(pc, "PC", "Ctrl+F9");
+        config.add_preset("VR", "");
+        config.presets
+    }
+
+    #[test]
+    fn test_check_preset_edit() {
+        use super::check_preset_edit;
+        let presets = presets();
+        let (pc, vr) = (presets[0].id, presets[1].id);
+        assert!(check_preset_edit(&presets, None, "翻訳", "F10").is_ok());
+        assert!(check_preset_edit(&presets, None, "翻訳", "").is_ok());
+        // 自分自身の名前とキーはそのまま保存できる
+        assert!(check_preset_edit(&presets, Some(pc), "PC", "Ctrl+F9").is_ok());
+        assert!(check_preset_edit(&presets, None, "", "F10").is_err());
+        assert!(check_preset_edit(&presets, None, "PC", "F10").is_err());
+        assert!(check_preset_edit(&presets, Some(vr), "VR", "not a key").is_err());
+        // 書き方が違っても同じキーなら重複
+        let err = check_preset_edit(&presets, Some(vr), "VR", "ctrl+f9").unwrap_err();
+        assert!(err.contains("「PC」"), "{err}");
+    }
+
+    #[test]
+    fn test_preset_triggers() {
+        use super::preset_triggers;
+        let presets = presets();
+        assert_eq!(preset_triggers(&presets[0], false), "呼び出し: Ctrl+F9");
+        assert_eq!(
+            preset_triggers(&presets[0], true),
+            "呼び出し: Ctrl+F9 / SteamVR の録音ボタン"
+        );
+        assert_eq!(
+            preset_triggers(&presets[1], true),
+            "呼び出し: SteamVR の録音ボタン"
+        );
+        assert_eq!(preset_triggers(&presets[1], false), "呼び出しキーなし");
     }
 
     #[test]

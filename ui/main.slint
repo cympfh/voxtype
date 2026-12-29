@@ -210,7 +210,7 @@ export component MainWindow inherits Window {
     min-height: 700px;
     // 初期サイズ。全部の要素(最下部の「QvPen を呼ぶ」まで)が見切れない高さにする
     preferred-width: 520px;
-    preferred-height: 840px;
+    preferred-height: 910px;
 
     // --- 表示用(Rust から書き込む) ---
     in property <string> status-text: "";
@@ -228,6 +228,21 @@ export component MainWindow inherits Window {
     in property <string> app-version: "";
     in property <string> update-button-label: "最新版をチェック";
     in property <bool> update-button-enabled: true;
+
+    // --- プリセット。送り先と加工は選択中のプリセットの中身 ---
+    in property <[string]> preset-names: [];
+    in-out property <int> preset-index: 0;
+    in property <string> preset-name: "";
+    // 選択中のプリセットの呼び出し方(例: 呼び出し: F9)
+    in property <string> preset-triggers: "";
+    // 編集ページ
+    in-out property <bool> show-preset-edit: false;
+    in property <bool> preset-edit-is-new: false;
+    in-out property <string> preset-edit-name: "";
+    in-out property <string> preset-edit-shortcut: "";
+    in property <string> preset-edit-error: "";
+    in property <bool> preset-can-delete: false;
+    in-out property <bool> preset-edit-confirm-delete: false;
 
     // --- 送り先と加工(UI と Rust で同期する) ---
     in-out property <bool> clipboard-enabled: true;
@@ -260,8 +275,8 @@ export component MainWindow inherits Window {
     in-out property <string> translate-langs-text: "";
     // 翻訳用モデル。TranslateModel::ALL の並び (0=grok-4.20 1=grok-4.7 2=grok-4.5 3=grok-4.3)
     in-out property <int> translate-model-index: 0;
-    // 録音開始/停止のグローバルショートカットキー(空で無効)
-    in-out property <string> shortcut-key: "";
+    // SteamVR のボタン割り当てで録音するときのプリセット(preset-names の位置)
+    in-out property <int> steamvr-preset-index: 0;
     // VRChat スクリーンショットのフォルダ(質問モードの写真自動添付)
     in-out property <string> vrchat-photo-dir: "";
     // 写真自動添付の有効時間(秒)。0 で無効
@@ -273,6 +288,10 @@ export component MainWindow inherits Window {
     // --- コールバック ---
     callback start-stop();
     callback start-calibration();
+    callback select-preset(int);
+    callback open-preset-edit(bool);
+    callback save-preset-edit();
+    callback delete-preset();
     callback toggle-clipboard(bool);
     callback toggle-auto-input(bool);
     callback toggle-send-enter(bool);
@@ -290,7 +309,7 @@ export component MainWindow inherits Window {
     callback update-button-clicked();
 
     // ============ メインのページ ============
-    if !show-settings: VerticalBox {
+    if !show-settings && !show-preset-edit: VerticalBox {
         padding: 14px;
         spacing: 8px;
 
@@ -362,8 +381,33 @@ export component MainWindow inherits Window {
             }
         }
 
+        HorizontalBox {
+            spacing: 8px;
+            padding: 0px;
+            Text { text: "プリセット:"; vertical-alignment: center; }
+            ComboBox {
+                horizontal-stretch: 1;
+                model: root.preset-names;
+                current-index <=> root.preset-index;
+                selected(_) => { root.select-preset(root.preset-index); }
+            }
+            Button {
+                text: "編集";
+                clicked => { root.open-preset-edit(false); }
+            }
+            Button {
+                text: "＋ 追加";
+                clicked => { root.open-preset-edit(true); }
+            }
+        }
+        Text {
+            text: root.preset-triggers;
+            font-size: 12px;
+            color: #aaaaaa;
+        }
+
         GroupBox {
-            title: "送り先";
+            title: "「" + root.preset-name + "」の送り先";
             VerticalBox {
                 spacing: 4px;
                 padding-left: 8px;
@@ -392,7 +436,7 @@ export component MainWindow inherits Window {
         }
 
         GroupBox {
-            title: "加工";
+            title: "「" + root.preset-name + "」の加工";
             VerticalBox {
                 spacing: 6px;
                 padding-left: 8px;
@@ -438,6 +482,75 @@ export component MainWindow inherits Window {
         Button {
             text: "📝 QvPen を呼ぶ";
             clicked => { root.call-qvpen(); }
+        }
+    }
+
+    // ============ プリセットの編集ページ ============
+    if show-preset-edit && !show-settings: VerticalBox {
+        padding: 14px;
+        spacing: 8px;
+        alignment: start;
+
+        Text {
+            text: preset-edit-is-new ? "プリセットを追加" : "プリセットを編集";
+            font-size: 20px;
+            font-weight: 700;
+        }
+        if preset-edit-is-new: Text {
+            text: "「" + root.preset-name + "」の送り先と加工を写して作ります。中身は追加したあとメイン画面で変えられます。";
+            wrap: word-wrap;
+            color: #aaaaaa;
+        }
+
+        Text { text: "名前:"; }
+        LineEdit {
+            text <=> root.preset-edit-name;
+            placeholder-text: "例: PC、VRChat で質問";
+        }
+
+        Text { text: "ショートカットキー (このプリセットで録音開始/停止、空欄で無効):"; }
+        LineEdit {
+            text <=> root.preset-edit-shortcut;
+            placeholder-text: "例: F9, Ctrl+Shift+R";
+        }
+        Text {
+            text: "SteamVR の録音ボタンで使うプリセットは「⚙ 設定」で選びます。";
+            wrap: word-wrap;
+            font-size: 12px;
+            color: #aaaaaa;
+        }
+
+        if preset-edit-error != "": Text {
+            text: preset-edit-error;
+            color: #e5484d;
+            wrap: word-wrap;
+        }
+
+        HorizontalBox {
+            spacing: 10px;
+            padding: 0px;
+            alignment: start;
+            Button {
+                text: preset-edit-is-new ? "追加" : "保存";
+                primary: true;
+                min-width: 120px;
+                clicked => { root.save-preset-edit(); }
+            }
+            Button {
+                text: "キャンセル";
+                min-width: 120px;
+                clicked => { root.show-preset-edit = false; }
+            }
+            if preset-can-delete: Button {
+                text: preset-edit-confirm-delete ? "本当に削除する" : "削除…";
+                clicked => {
+                    if (root.preset-edit-confirm-delete) {
+                        root.delete-preset();
+                    } else {
+                        root.preset-edit-confirm-delete = true;
+                    }
+                }
+            }
         }
     }
 
@@ -500,10 +613,10 @@ export component MainWindow inherits Window {
                     clicked => { root.start-calibration(); }
                 }
 
-                Text { text: "ショートカットキー (録音開始/停止、空欄で無効):"; }
-                LineEdit {
-                    text <=> root.shortcut-key;
-                    placeholder-text: "例: F9, Ctrl+Shift+R";
+                Text { text: "SteamVR の録音ボタンで使うプリセット:"; }
+                ComboBox {
+                    model: root.preset-names;
+                    current-index <=> root.steamvr-preset-index;
                 }
 
                 Text { text: "VRChat の写真フォルダ (質問モードの自動添付):"; }
@@ -529,13 +642,6 @@ export component MainWindow inherits Window {
                 ComboBox {
                     model: ["grok-4.20", "grok-4.7", "grok-4.5", "grok-4.3"];
                     current-index <=> root.translate-model-index;
-                }
-
-                Text { text: "質問の思考レベル:"; }
-                ComboBox {
-                    model: ["low", "medium", "high"];
-                    current-index <=> root.question-reasoning-effort-index;
-                    selected(_) => { root.set-question-reasoning-effort(root.question-reasoning-effort-index); }
                 }
 
                 Text { text: "翻訳フォーマット ({source} {translated} が使えます):"; }

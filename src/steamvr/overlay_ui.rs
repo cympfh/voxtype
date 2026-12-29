@@ -1,7 +1,8 @@
 //! SteamVR オーバーレイの中身(egui)。描画先(WGL / テスト)に依存しないので全OSでテストできる。
 //!
 //! 見た目: 暗い背景にカードを並べる。上から、見出し(右上に小さな「キー割り当て」ボタンと録音中の表示) →
-//! Start/Stop と QvPen の大きなボタン → 送り先・加工の2枚のカード(各行は右端にスイッチ) →
+//! Start/Stop と QvPen の大きなボタン → プリセットのタブ →
+//! 選択中のプリセットの送り先・加工の2枚のカード(題名にプリセット名、各行は右端にスイッチ) →
 //! 認識結果のカード。右端には丸い A/B/X/Y ボタンが縦に4つ並ぶ(アバターパラメーターのオン/オフ)。
 //! 座標はすべて論理ピクセル(`LOGICAL_W` × `LOGICAL_H`)。実際のテクスチャは
 //! `PIXELS_PER_POINT` 倍の解像度で描くので、大きく表示しても文字がぼやけない。
@@ -10,7 +11,7 @@ use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{Color32, FontId, Pos2, Rect, Rounding, Sense, Stroke, pos2, vec2};
 
 use super::bridge::{
-    AvatarButtonView, OverlayAction, OverlayField, OverlaySnapshot, overlay_fields,
+    AvatarButtonView, OverlayAction, OverlayField, OverlaySnapshot, PresetView, overlay_fields,
 };
 use crate::avatar_buttons::LABELS;
 
@@ -39,6 +40,10 @@ const GAP: f32 = 14.0;
 const RADIUS: f32 = 14.0;
 /// 右端の丸いボタンの直径
 const AVATAR_D: f32 = 62.0;
+/// プリセットのタブの高さ
+const TAB_H: f32 = 44.0;
+/// 一度に並べるタブの数。これより多いときは最後の 1 枠を「次へ」にしてページを送る
+const TABS_PER_ROW: usize = 4;
 
 /// 押せる場所1つ分(テストでクリック位置を決めるのにも使う)
 #[derive(Debug, Clone, Copy)]
@@ -81,19 +86,11 @@ pub fn draw(
             let width = full.width() - PAD * 2.0;
 
             // 見出し。右上の小さなボタンで SteamVR のキー割り当て画面を VR の中に開く
-            let (effort_rect, bind_rect) = header(
+            let bind_rect = header(
                 ui,
                 snapshot,
                 Rect::from_min_size(pos2(left, y), vec2(width, 40.0)),
             );
-            let effort_label = format!("思考 {}", snapshot.question_reasoning_effort.as_str());
-            if small_button(ui, "cycle_question_effort", effort_rect, &effort_label) {
-                clicked.push(OverlayAction::CycleQuestionReasoningEffort);
-            }
-            targets.push(HitTarget {
-                action: OverlayAction::CycleQuestionReasoningEffort,
-                rect: effort_rect,
-            });
             if small_button(ui, "open_binding_ui", bind_rect, "キー割り当て") {
                 clicked.push(OverlayAction::OpenBindingUi);
             }
@@ -155,13 +152,32 @@ pub fn draw(
             });
             y += 64.0 + GAP;
 
+            // プリセットのタブ。下の2枚のカードは選択中のプリセットの中身
+            preset_tabs(
+                ui,
+                snapshot,
+                Rect::from_min_size(pos2(left, y), vec2(width, TAB_H)),
+                &mut clicked,
+                &mut targets,
+            );
+            y += TAB_H + 8.0;
+            let title = |what: &str| match snapshot
+                .presets
+                .iter()
+                .find(|p| p.id == snapshot.active_preset_id)
+            {
+                Some(p) => (format!("「{}」", p.name), format!("の{}", what)),
+                None => (String::new(), what.to_string()),
+            };
+
             // スイッチのカード: 送り先(先頭4つ)と 加工(残り)
             let fields = overlay_fields(snapshot);
             let (outputs, processing) = fields.split_at(4);
             let col_w = (width - GAP) / 2.0;
             let h1 = toggle_card(
                 ui,
-                "送り先",
+                title("送り先"),
+                None,
                 outputs,
                 pos2(left, y),
                 col_w,
@@ -170,7 +186,11 @@ pub fn draw(
             );
             let h2 = toggle_card(
                 ui,
-                "加工",
+                title("加工"),
+                Some((
+                    format!("思考 {}", snapshot.question_reasoning_effort.as_str()),
+                    OverlayAction::CycleQuestionReasoningEffort,
+                )),
                 processing,
                 pos2(left + col_w + GAP, y),
                 col_w,
@@ -192,8 +212,8 @@ pub fn draw(
     (clicked, targets)
 }
 
-/// 見出しを描き、思考レベルのボタンとキー割り当てボタンの場所を返す。
-fn header(ui: &egui::Ui, snapshot: &OverlaySnapshot, rect: Rect) -> (Rect, Rect) {
+/// 見出しを描き、キー割り当てボタンの場所を返す。
+fn header(ui: &egui::Ui, snapshot: &OverlaySnapshot, rect: Rect) -> Rect {
     let p = ui.painter();
     p.text(
         pos2(rect.left() + 2.0, rect.center().y),
@@ -226,30 +246,114 @@ fn header(ui: &egui::Ui, snapshot: &OverlaySnapshot, rect: Rect) -> (Rect, Rect)
         galley,
         color::TEXT,
     );
-    let bind_w = ui.fonts(|f| {
-        f.layout_no_wrap(
-            "キー割り当て".to_string(),
-            FontId::proportional(14.0),
-            color::TEXT,
-        )
-        .size()
-        .x
-    }) + 28.0;
-    let bind = Rect::from_center_size(
+    let bind_w = small_button_width(ui, "キー割り当て");
+    Rect::from_center_size(
         pos2(pill.left() - 8.0 - bind_w / 2.0, rect.center().y),
         vec2(bind_w, 32.0),
+    )
+}
+
+/// 1 行に収まらない文字は末尾を … にする
+fn elided(
+    ui: &egui::Ui,
+    text: &str,
+    size: f32,
+    color: Color32,
+    max_width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = LayoutJob::single_section(
+        text.to_string(),
+        TextFormat {
+            font_id: FontId::proportional(size),
+            color,
+            ..Default::default()
+        },
     );
-    let effort_label = format!("思考 {}", snapshot.question_reasoning_effort.as_str());
-    let effort_w = ui.fonts(|f| {
-        f.layout_no_wrap(effort_label, FontId::proportional(14.0), color::TEXT)
+    job.wrap = TextWrapping::truncate_at_width(max_width.max(0.0));
+    ui.fonts(|f| f.layout_job(job))
+}
+
+/// プリセットのタブを横に並べる。選択中は青く塗る。
+/// `TABS_PER_ROW` より多いときは、選択中のタブがあるページを出し、右端の「次へ」でめくる
+fn preset_tabs(
+    ui: &mut egui::Ui,
+    snapshot: &OverlaySnapshot,
+    rect: Rect,
+    clicked: &mut Vec<OverlayAction>,
+    targets: &mut Vec<HitTarget>,
+) {
+    let all = &snapshot.presets;
+    if all.is_empty() {
+        return;
+    }
+    let paged = all.len() > TABS_PER_ROW;
+    let per_page = if paged { TABS_PER_ROW - 1 } else { all.len() };
+    let pages = all.len().div_ceil(per_page);
+    let active = all
+        .iter()
+        .position(|p| p.id == snapshot.active_preset_id)
+        .unwrap_or(0);
+    // (選択中の id, めくったページ)。選択が変わったら、そのタブのあるページに戻す
+    let page_id = ui.id().with("preset_page");
+    let mut page = match ui.ctx().data(|d| d.get_temp::<(u32, usize)>(page_id)) {
+        Some((id, page)) if id == snapshot.active_preset_id && page < pages => page,
+        _ => active / per_page,
+    };
+
+    let slots = if paged { TABS_PER_ROW } else { all.len() };
+    let gap = 8.0;
+    let w = (rect.width() - gap * (slots - 1) as f32) / slots as f32;
+    let slot =
+        |i: usize| Rect::from_min_size(rect.min + vec2((w + gap) * i as f32, 0.0), vec2(w, TAB_H));
+
+    let shown: Vec<&PresetView> = all.iter().skip(page * per_page).take(per_page).collect();
+    for (i, preset) in shown.into_iter().enumerate() {
+        let action = OverlayAction::SelectPreset(preset.id);
+        let selected = preset.id == snapshot.active_preset_id;
+        if tab(ui, ("preset", preset.id), slot(i), &preset.name, selected) {
+            clicked.push(action);
+        }
+        targets.push(HitTarget {
+            action,
+            rect: slot(i),
+        });
+    }
+    if paged {
+        let label = format!("{}/{} ▶", page + 1, pages);
+        if tab(ui, ("preset_next", 0), slot(slots - 1), &label, false) {
+            page = (page + 1) % pages;
+        }
+    }
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(page_id, (snapshot.active_preset_id, page)));
+}
+
+/// タブ 1 つ。押されたら true
+fn tab(ui: &mut egui::Ui, id: (&str, u32), rect: Rect, label: &str, selected: bool) -> bool {
+    let resp = ui.interact(rect, ui.id().with(id), Sense::click());
+    let (fill, text) = if selected {
+        (color::ACCENT, Color32::WHITE)
+    } else {
+        (color::SECONDARY, color::SUBTEXT)
+    };
+    let p = ui.painter();
+    p.rect_filled(rect, Rounding::same(10.0), fill);
+    if resp.is_pointer_button_down_on() {
+        p.rect_filled(rect, Rounding::same(10.0), Color32::from_black_alpha(60));
+    } else if resp.hovered() {
+        p.rect_filled(rect, Rounding::same(10.0), Color32::from_white_alpha(22));
+    }
+    let galley = elided(ui, label, 16.0, text, rect.width() - 16.0);
+    p.galley(rect.center() - galley.size() / 2.0, galley, text);
+    released_on(&resp)
+}
+
+fn small_button_width(ui: &egui::Ui, label: &str) -> f32 {
+    ui.fonts(|f| {
+        f.layout_no_wrap(label.to_string(), FontId::proportional(14.0), color::TEXT)
             .size()
             .x
-    }) + 28.0;
-    let effort = Rect::from_center_size(
-        pos2(bind.left() - 8.0 - effort_w / 2.0, rect.center().y),
-        vec2(effort_w, 32.0),
-    );
-    (effort, bind)
+    }) + 28.0
 }
 
 /// 見出しに置く控えめなボタン(枠線だけ)。押されたら true。
@@ -372,9 +476,13 @@ fn card(ui: &egui::Ui, rect: Rect) {
 }
 
 /// スイッチの並んだカード。高さを返す。
+/// `title` は (プリセット名, 後ろに続く文字)。長い名前は名前だけを省略する。
+/// `button` は一番下の行の右端に置く小さなボタン
+#[allow(clippy::too_many_arguments)]
 fn toggle_card(
     ui: &mut egui::Ui,
-    title: &str,
+    title: (String, String),
+    button: Option<(String, OverlayAction)>,
     fields: &[OverlayField],
     min: Pos2,
     width: f32,
@@ -401,14 +509,31 @@ fn toggle_card(
             ((g.size().y + 20.0).max(46.0), g)
         })
         .collect();
-    let height = title_h + rows.iter().map(|r| r.0).sum::<f32>() + inner * 2.0;
+    let button_h = if button.is_some() { 46.0 } else { 0.0 };
+    let height = title_h + rows.iter().map(|r| r.0).sum::<f32>() + button_h + inner * 2.0;
     let rect = Rect::from_min_size(min, vec2(width, height));
     card(ui, rect);
-    ui.painter().text(
-        pos2(rect.left() + 20.0, rect.top() + 24.0),
-        egui::Align2::LEFT_CENTER,
-        title,
-        FontId::proportional(14.0),
+    let title_y = rect.top() + 24.0;
+    let (name, suffix) = title;
+    let title_left = rect.left() + 20.0;
+    let suffix = elided(ui, &suffix, 14.0, color::CAPTION, f32::INFINITY);
+    let name = elided(
+        ui,
+        &name,
+        14.0,
+        color::ACCENT,
+        rect.right() - 20.0 - title_left - suffix.size().x,
+    );
+    let suffix_x = title_left + name.size().x;
+    let p = ui.painter();
+    p.galley(
+        pos2(title_left, title_y - name.size().y / 2.0),
+        name,
+        color::ACCENT,
+    );
+    p.galley(
+        pos2(suffix_x, title_y - suffix.size().y / 2.0),
+        suffix,
         color::CAPTION,
     );
     let mut y = rect.top() + title_h + inner;
@@ -456,6 +581,20 @@ fn toggle_card(
             rect: row,
         });
         y += h;
+    }
+    if let Some((label, action)) = button {
+        let w = small_button_width(ui, &label);
+        let button_rect = Rect::from_center_size(
+            pos2(rect.right() - 20.0 - w / 2.0, y + button_h / 2.0),
+            vec2(w, 32.0),
+        );
+        if small_button(ui, "card_button", button_rect, &label) {
+            clicked.push(action);
+        }
+        targets.push(HitTarget {
+            action,
+            rect: button_rect,
+        });
     }
     height
 }
@@ -631,8 +770,29 @@ mod tests {
         vec2(LOGICAL_W, LOGICAL_H)
     }
 
+    fn presets(names: &[&str]) -> Vec<PresetView> {
+        names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| PresetView {
+                id: i as u32 + 1,
+                name: name.to_string(),
+            })
+            .collect()
+    }
+
+    fn rect_of(targets: &[HitTarget], action: OverlayAction) -> Rect {
+        targets
+            .iter()
+            .find(|t| t.action == action)
+            .unwrap_or_else(|| panic!("{action:?} が無い"))
+            .rect
+    }
+
     fn snapshot() -> OverlaySnapshot {
         OverlaySnapshot {
+            presets: presets(&["PC", "VR"]),
+            active_preset_id: 2,
             clipboard_enabled: true,
             auto_input_enabled: false,
             auto_input_send_enter: false,
@@ -695,8 +855,8 @@ mod tests {
         setup_style(&ctx);
         let s = snapshot();
         let (_, targets) = frame(&ctx, &s, vec![]);
-        // 思考レベル、キー割り当て、A/B/X(Y は未設定)、Start/Stop、QvPen、スイッチ 8 つ
-        assert_eq!(targets.len(), 15);
+        // キー割り当て、A/B/X(Y は未設定)、Start/Stop、QvPen、プリセット 2 つ、思考レベル、スイッチ 8 つ
+        assert_eq!(targets.len(), 17);
         for t in &targets {
             let (clicked, _) = frame(&ctx, &s, click(t.rect.center()));
             assert_eq!(clicked, vec![t.action], "{:?} を押したとき", t.action);
@@ -747,12 +907,11 @@ mod tests {
         let s = snapshot();
         let (_, targets) = frame(&ctx, &s, vec![]);
         let fields: Vec<OverlayAction> = overlay_fields(&s).iter().map(|f| f.action).collect();
-        assert_eq!(
-            targets[0].action,
-            OverlayAction::CycleQuestionReasoningEffort
-        );
-        assert_eq!(targets[1].action, OverlayAction::OpenBindingUi);
-        let switches: Vec<OverlayAction> = targets[7..15].iter().map(|t| t.action).collect();
+        let switches: Vec<OverlayAction> = targets
+            .iter()
+            .map(|t| t.action)
+            .filter(|a| fields.contains(a))
+            .collect();
         assert_eq!(switches, fields);
     }
 
@@ -764,23 +923,12 @@ mod tests {
             let mut s = snapshot();
             s.is_recording = rec;
             let (_, targets) = frame(&ctx, &s, vec![]);
-            let effort = targets[0].rect;
-            let open = targets[1].rect;
-            let rec_btn = targets[5].rect;
+            let open = rect_of(&targets, OverlayAction::OpenBindingUi);
+            let rec_btn = rect_of(&targets, OverlayAction::ToggleRecording);
             assert!(open.bottom() < rec_btn.top(), "見出しの行に無い");
-            assert!(
-                effort.bottom() < rec_btn.top(),
-                "思考ボタンが見出しの行に無い"
-            );
             assert!(open.right() < LOGICAL_W - 20.0 - 60.0, "状態表示と重なる");
-            assert!(
-                effort.right() <= open.left(),
-                "思考ボタンがキー割り当てと重なる"
-            );
-            assert!(effort.left() > 20.0 + 180.0, "見出しの文字と重なる");
             assert!(open.left() > 20.0 + 200.0, "見出しの文字と重なる");
             assert!(open.width() < 160.0, "小さなボタンになっていない");
-            assert!(effort.width() < 160.0, "思考ボタンが大きすぎる");
         }
     }
 
@@ -815,7 +963,7 @@ mod tests {
                     .rect
             })
             .collect();
-        let header_bottom = targets[0].rect.bottom().max(targets[1].rect.bottom());
+        let header_bottom = rect_of(&targets, OverlayAction::OpenBindingUi).bottom();
         for (i, r) in av.iter().enumerate() {
             assert_eq!(r.right(), LOGICAL_W - 20.0, "右端に揃っていない");
             assert!(r.top() > header_bottom, "見出しと重なる");
@@ -911,7 +1059,10 @@ mod tests {
         setup_style(&ctx);
         let s = snapshot();
         let (_, targets) = frame(&ctx, &s, vec![]);
-        let t = targets[4];
+        let t = *targets
+            .iter()
+            .find(|t| t.action == OverlayAction::ToggleRecording)
+            .unwrap();
         let c = t.rect.center();
         assert_eq!(
             jittery_click(&ctx, &s, c, &[vec2(2.0, 1.0)], c, 1.5),
@@ -925,7 +1076,10 @@ mod tests {
         setup_style(&ctx);
         let s = snapshot();
         let (_, targets) = frame(&ctx, &s, vec![]);
-        let t = targets[4];
+        let t = *targets
+            .iter()
+            .find(|t| t.action == OverlayAction::ToggleRecording)
+            .unwrap();
         let c = t.rect.center();
         // 押したまま別の場所(見出しの文字の上)へ動かして離す
         let away = pos2(60.0, 40.0);
@@ -1007,7 +1161,7 @@ mod tests {
         setup_style(&ctx);
         let s = long_snapshot();
         let (_, targets) = frame(&ctx, &s, vec![]);
-        assert_eq!(targets.len(), 15);
+        assert_eq!(targets.len(), 17);
         for t in &targets {
             let c = t.rect.center();
             let clicked = jittery_click(&ctx, &s, c, &[vec2(4.0, -3.0)], c + vec2(3.0, 3.0), 0.3);
@@ -1033,6 +1187,126 @@ mod tests {
         );
         assert_eq!(overlay_fields(&s).len(), 8);
         assert!(overlay_fields(&s).iter().all(|f| f.label != "写真質問"));
+    }
+
+    #[test]
+    fn preset_tabs_sit_right_above_the_cards_they_control() {
+        let ctx = egui::Context::default();
+        let (_, targets) = frame(&ctx, &snapshot(), vec![]);
+        let pc = rect_of(&targets, OverlayAction::SelectPreset(1));
+        let vr = rect_of(&targets, OverlayAction::SelectPreset(2));
+        assert_eq!(pc.top(), vr.top());
+        assert!(pc.right() < vr.left());
+        assert!(pc.top() > rect_of(&targets, OverlayAction::ToggleRecording).bottom());
+        for action in [
+            OverlayAction::ToggleClipboard,
+            OverlayAction::ToggleProofread,
+            OverlayAction::CycleQuestionReasoningEffort,
+        ] {
+            assert!(pc.bottom() < rect_of(&targets, action).top());
+        }
+    }
+
+    /// 描いた文字を全部集める
+    fn drawn_texts(ctx: &egui::Context, s: &OverlaySnapshot) -> String {
+        fn collect(shape: &egui::Shape, out: &mut String) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    for row in &t.galley.rows {
+                        out.extend(row.glyphs.iter().map(|g| g.chr));
+                    }
+                    out.push('\n');
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+                _ => {}
+            }
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, logical_size())),
+            ..Default::default()
+        };
+        let output = ctx.run(input, |ctx| {
+            draw(ctx, s);
+        });
+        let mut out = String::new();
+        for clipped in &output.shapes {
+            collect(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn card_titles_name_the_active_preset() {
+        let ctx = egui::Context::default();
+        let mut s = snapshot();
+        let texts = drawn_texts(&ctx, &s);
+        // 送り先と加工の両方のカードに出る
+        assert_eq!(texts.matches("「VR」").count(), 2, "{texts}");
+        assert_eq!(texts.matches("「PC」").count(), 0, "{texts}");
+        s.active_preset_id = 1;
+        let texts = drawn_texts(&ctx, &s);
+        assert_eq!(texts.matches("「PC」").count(), 2, "{texts}");
+    }
+
+    #[test]
+    fn effort_button_sits_below_the_modes() {
+        let ctx = egui::Context::default();
+        let (_, targets) = frame(&ctx, &snapshot(), vec![]);
+        let effort = rect_of(&targets, OverlayAction::CycleQuestionReasoningEffort);
+        let question = rect_of(
+            &targets,
+            OverlayAction::SetMode(crate::config::Mode::Question),
+        );
+        assert!(effort.top() >= question.bottom());
+    }
+
+    #[test]
+    fn long_preset_names_do_not_break_the_layout() {
+        let ctx = egui::Context::default();
+        let mut s = snapshot();
+        let (_, before) = frame(&ctx, &s, vec![]);
+        s.presets = presets(&[
+            "とても長い名前のプリセットその一",
+            "とても長い名前のプリセットその二",
+        ]);
+        let (_, after) = frame(&ctx, &s, vec![]);
+        let rects = |t: &[HitTarget]| t.iter().map(|t| t.rect).collect::<Vec<_>>();
+        assert_eq!(rects(&before), rects(&after));
+    }
+
+    #[test]
+    fn many_presets_are_paged_and_all_reachable() {
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let mut s = snapshot();
+        s.presets = presets(&["1", "2", "3", "4", "5", "6", "7"]);
+        s.active_preset_id = 5;
+        let ids = |targets: &[HitTarget]| -> Vec<u32> {
+            targets
+                .iter()
+                .filter_map(|t| match t.action {
+                    OverlayAction::SelectPreset(id) => Some(id),
+                    _ => None,
+                })
+                .collect()
+        };
+        // 選択中のタブがあるページから始まる
+        let (_, targets) = frame(&ctx, &s, vec![]);
+        assert_eq!(ids(&targets), vec![4, 5, 6]);
+        // 右端の「次へ」でめくる。それ自体はアプリに何も送らない
+        let last = rect_of(&targets, OverlayAction::SelectPreset(6));
+        let next = last.center() + vec2(last.width() + 8.0, 0.0);
+        let (clicked, _) = frame(&ctx, &s, click(next));
+        assert!(clicked.is_empty());
+        let (_, targets) = frame(&ctx, &s, vec![]);
+        assert_eq!(ids(&targets), vec![7]);
+        frame(&ctx, &s, click(next));
+        let (_, targets) = frame(&ctx, &s, vec![]);
+        assert_eq!(ids(&targets), vec![1, 2, 3]);
+        // ほかから選択が変わったら、そのタブのあるページに移る
+        s.active_preset_id = 7;
+        let (_, targets) = frame(&ctx, &s, vec![]);
+        assert_eq!(ids(&targets), vec![7]);
     }
 
     #[test]

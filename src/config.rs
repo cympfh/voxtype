@@ -33,6 +33,9 @@ pub fn copy_legacy_config_if_needed(new_dir: &Path, old_dir: &Path) -> Result<bo
     Ok(true)
 }
 
+/// 最初からあるプリセットの名前
+pub const DEFAULT_PRESET_NAME: &str = "デフォルト";
+
 /// 認識結果の加工モード(排他)。パイプラインの【モード選択】に対応する
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -222,6 +225,46 @@ impl<'de> Deserialize<'de> for TranslateModel {
     }
 }
 
+/// プリセット: 送り先と加工の組み合わせに名前と呼び出しキーを付けたもの
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Preset {
+    /// 並び替えや削除をしても変わらない番号
+    #[serde(default)]
+    pub id: u32,
+    #[serde(default)]
+    pub name: String,
+    /// このプリセットで録音を始めるグローバルショートカットキー。空なら無し
+    #[serde(default)]
+    pub shortcut_key: String,
+    #[serde(default = "default_clipboard_enabled")]
+    pub clipboard_enabled: bool,
+    #[serde(default = "default_auto_input_enabled")]
+    pub auto_input_enabled: bool,
+    #[serde(default = "default_auto_input_send_enter")]
+    pub auto_input_send_enter: bool,
+    #[serde(default = "default_vrchat_enabled")]
+    pub vrchat_enabled: bool,
+    #[serde(default)]
+    pub proofread_enabled: bool,
+    #[serde(default)]
+    pub mode: Mode,
+    #[serde(default = "default_translate_lang_selected")]
+    pub translate_lang_selected: String,
+    #[serde(default)]
+    pub question_reasoning_effort: QuestionReasoningEffort,
+}
+
+impl Preset {
+    /// 加工に Grok が要るか
+    pub fn needs_llm(&self) -> bool {
+        self.proofread_enabled || self.mode != Mode::Echo
+    }
+}
+
+/// 送り先と加工の設定(`clipboard_enabled` 〜 `mode` と `translate_lang_selected`、
+/// `question_reasoning_effort`)は、選択中のプリセットの作業用コピー。
+/// 画面での変更はここに入り、`store_active` で `presets` に書き戻す。
+/// 選択の切り替えは必ず `select_preset` を通す
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
@@ -271,9 +314,15 @@ pub struct Config {
     /// SteamVR オーバーレイの表示幅(メートル)。起動時に読む
     #[serde(default = "default_steamvr_overlay_width_m")]
     pub steamvr_overlay_width_m: f32,
-    /// 録音開始/停止のグローバルショートカットキー。空なら無効
-    #[serde(default = "default_shortcut_key")]
-    pub shortcut_key: String,
+    /// プリセットの一覧。`migrate_and_parse` を通せば必ず 1 つ以上ある
+    #[serde(default = "default_presets")]
+    pub presets: Vec<Preset>,
+    /// 選択中のプリセットの id
+    #[serde(default = "default_preset_id")]
+    pub active_preset_id: u32,
+    /// SteamVR のボタン割り当てで録音を始めるときのプリセットの id
+    #[serde(default = "default_preset_id")]
+    pub steamvr_preset_id: u32,
     /// VR パネル右端の A/B/X/Y ボタン(アバターパラメーター)
     #[serde(default = "crate::avatar_buttons::default_buttons")]
     pub avatar_buttons: [crate::avatar_buttons::AvatarButton; 4],
@@ -322,6 +371,26 @@ fn default_translate_lang_selected() -> String {
 
 fn default_shortcut_key() -> String {
     "F9".to_string()
+}
+
+fn default_preset_id() -> u32 {
+    1
+}
+
+fn default_presets() -> Vec<Preset> {
+    vec![Preset {
+        id: default_preset_id(),
+        name: DEFAULT_PRESET_NAME.to_string(),
+        shortcut_key: default_shortcut_key(),
+        clipboard_enabled: default_clipboard_enabled(),
+        auto_input_enabled: default_auto_input_enabled(),
+        auto_input_send_enter: default_auto_input_send_enter(),
+        vrchat_enabled: default_vrchat_enabled(),
+        proofread_enabled: false,
+        mode: Mode::default(),
+        translate_lang_selected: default_translate_lang_selected(),
+        question_reasoning_effort: QuestionReasoningEffort::default(),
+    }]
 }
 
 fn default_translate_format() -> String {
@@ -394,7 +463,9 @@ impl Default for Config {
             translate_pending_format: default_pending_format(),
             question_pending_format: default_pending_format(),
             steamvr_overlay_width_m: default_steamvr_overlay_width_m(),
-            shortcut_key: default_shortcut_key(),
+            presets: default_presets(),
+            active_preset_id: default_preset_id(),
+            steamvr_preset_id: default_preset_id(),
             avatar_buttons: crate::avatar_buttons::default_buttons(),
             vrchat_photo_dir: default_vrchat_photo_dir(),
             vrchat_photo_recent_secs: default_vrchat_photo_recent_secs(),
@@ -487,10 +558,170 @@ impl Config {
             obj.remove("eliza_response_to_vrchat_enabled");
             obj.remove("eliza_url");
         }
-        serde_json::from_value(value).map_err(|e| e.to_string())
+        // 0.13 まではプリセットが無かった。今までの設定とショートカットキーを 1 つ目のプリセットにする
+        let old_shortcut = value.as_object_mut().and_then(|obj| {
+            let had_presets = obj.contains_key("presets");
+            let key = obj.remove("shortcut_key");
+            (!had_presets).then(|| {
+                key.and_then(|v| v.as_str().map(str::to_string))
+                    .unwrap_or_else(default_shortcut_key)
+            })
+        });
+        let mut config: Self = serde_json::from_value(value).map_err(|e| e.to_string())?;
+        if let Some(shortcut_key) = old_shortcut {
+            config.store_active();
+            config.presets[0].shortcut_key = shortcut_key;
+        }
+        config.normalize_presets();
+        Ok(config)
     }
 
-    pub fn save(&self) -> Result<(), String> {
+    /// 手で編集された設定ファイルなどで崩れたプリセットを直し、選択中のものを読み込む
+    fn normalize_presets(&mut self) {
+        if self.presets.is_empty() {
+            self.presets = default_presets();
+            self.active_preset_id = default_preset_id();
+            self.store_active();
+        }
+        let mut seen: Vec<u32> = Vec::new();
+        for i in 0..self.presets.len() {
+            if self.presets[i].id == 0 || seen.contains(&self.presets[i].id) {
+                self.presets[i].id = self.next_preset_id();
+            }
+            seen.push(self.presets[i].id);
+            if self.presets[i].name.trim().is_empty() {
+                self.presets[i].name = format!("プリセット {}", i + 1);
+            }
+        }
+        if self.preset(self.active_preset_id).is_none() {
+            self.active_preset_id = self.presets[0].id;
+        }
+        if self.preset(self.steamvr_preset_id).is_none() {
+            self.steamvr_preset_id = self.active_preset_id;
+        }
+        self.load_active();
+    }
+
+    fn next_preset_id(&self) -> u32 {
+        self.presets.iter().map(|p| p.id).max().unwrap_or(0) + 1
+    }
+
+    pub fn preset(&self, id: u32) -> Option<&Preset> {
+        self.presets.iter().find(|p| p.id == id)
+    }
+
+    pub fn active_preset_index(&self) -> usize {
+        self.presets
+            .iter()
+            .position(|p| p.id == self.active_preset_id)
+            .unwrap_or(0)
+    }
+
+    /// 選択中のプリセット。画面で変えたばかりの値も入っている
+    pub fn active_preset(&self) -> Preset {
+        let stored = &self.presets[self.active_preset_index()];
+        Preset {
+            id: stored.id,
+            name: stored.name.clone(),
+            shortcut_key: stored.shortcut_key.clone(),
+            clipboard_enabled: self.clipboard_enabled,
+            auto_input_enabled: self.auto_input_enabled,
+            auto_input_send_enter: self.auto_input_send_enter,
+            vrchat_enabled: self.vrchat_enabled,
+            proofread_enabled: self.proofread_enabled,
+            mode: self.mode,
+            translate_lang_selected: self.translate_lang_selected.clone(),
+            question_reasoning_effort: self.question_reasoning_effort,
+        }
+    }
+
+    /// id のプリセットの今の値。選択中なら画面で変えたばかりの値も入る。
+    /// 消されていたら選択中のものを返す
+    pub fn preset_now(&self, id: u32) -> Preset {
+        if id == self.active_preset_id {
+            return self.active_preset();
+        }
+        self.preset(id)
+            .cloned()
+            .unwrap_or_else(|| self.active_preset())
+    }
+
+    /// 今の送り先と加工の設定を、選択中のプリセットに書き戻す
+    fn store_active(&mut self) {
+        let i = self.active_preset_index();
+        self.presets[i] = self.active_preset();
+    }
+
+    /// 選択中のプリセットを、今の送り先と加工の設定に読み込む
+    fn load_active(&mut self) {
+        let p = self.presets[self.active_preset_index()].clone();
+        self.clipboard_enabled = p.clipboard_enabled;
+        self.auto_input_enabled = p.auto_input_enabled;
+        self.auto_input_send_enter = p.auto_input_send_enter;
+        self.vrchat_enabled = p.vrchat_enabled;
+        self.proofread_enabled = p.proofread_enabled;
+        self.mode = p.mode;
+        self.translate_lang_selected = p.translate_lang_selected;
+        self.question_reasoning_effort = p.question_reasoning_effort;
+    }
+
+    /// プリセットを切り替える。今の設定は元のプリセットに残る。知らない id なら何もせず false
+    pub fn select_preset(&mut self, id: u32) -> bool {
+        if self.preset(id).is_none() {
+            return false;
+        }
+        self.store_active();
+        self.active_preset_id = id;
+        self.load_active();
+        true
+    }
+
+    /// 選択中のプリセットの設定を写した新しいプリセットを末尾に足し、選択する
+    pub fn add_preset(&mut self, name: &str, shortcut_key: &str) -> u32 {
+        self.store_active();
+        let id = self.next_preset_id();
+        let preset = Preset {
+            id,
+            name: name.to_string(),
+            shortcut_key: shortcut_key.to_string(),
+            ..self.active_preset()
+        };
+        self.presets.push(preset);
+        self.active_preset_id = id;
+        id
+    }
+
+    /// 名前とショートカットキーを変える
+    pub fn edit_preset(&mut self, id: u32, name: &str, shortcut_key: &str) {
+        if let Some(p) = self.presets.iter_mut().find(|p| p.id == id) {
+            p.name = name.to_string();
+            p.shortcut_key = shortcut_key.to_string();
+        }
+    }
+
+    /// プリセットを消す。最後の 1 つは消せない(false)。
+    /// 選択中のものを消したら隣を選び、SteamVR 用を消したら選択中のものに変える
+    pub fn delete_preset(&mut self, id: u32) -> bool {
+        let Some(i) = self.presets.iter().position(|p| p.id == id) else {
+            return false;
+        };
+        if self.presets.len() == 1 {
+            return false;
+        }
+        self.store_active();
+        self.presets.remove(i);
+        if self.active_preset_id == id {
+            self.active_preset_id = self.presets[i.min(self.presets.len() - 1)].id;
+            self.load_active();
+        }
+        if self.steamvr_preset_id == id {
+            self.steamvr_preset_id = self.active_preset_id;
+        }
+        true
+    }
+
+    pub fn save(&mut self) -> Result<(), String> {
+        self.store_active();
         let path = Self::config_path()?;
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| format!("Failed to serialize config: {}", e))?;
@@ -509,10 +740,10 @@ impl Config {
         self.auto_input_enabled = false;
     }
 
-    /// 翻訳先言語。選択中の値(候補に無ければ先頭)を Grok に渡す表示名に解決する
-    pub fn translate_target_lang(&self) -> String {
-        let selected = if self.translate_langs.contains(&self.translate_lang_selected) {
-            self.translate_lang_selected.clone()
+    /// 翻訳先言語。選んだ値(候補に無ければ先頭)を Grok に渡す表示名に解決する
+    pub fn translate_target_lang(&self, selected: &str) -> String {
+        let selected = if self.translate_langs.iter().any(|l| l == selected) {
+            selected.to_string()
         } else {
             self.translate_langs
                 .first()
@@ -708,19 +939,31 @@ mod tests {
         let mut config = Config::default();
         // 既定は ZH/EN で先頭の ZH が選ばれる
         assert_eq!(config.translate_langs, vec!["ZH", "EN"]);
-        assert_eq!(config.translate_target_lang(), "中国語");
+        assert_eq!(
+            config.translate_target_lang(&config.translate_lang_selected),
+            "中国語"
+        );
 
         config.translate_lang_selected = "EN".to_string();
-        assert_eq!(config.translate_target_lang(), "英語");
+        assert_eq!(
+            config.translate_target_lang(&config.translate_lang_selected),
+            "英語"
+        );
 
         // 自由記述の言語はそのまま Grok に渡す
         config.translate_langs = vec!["ZH".to_string(), "フランス語".to_string()];
         config.translate_lang_selected = "フランス語".to_string();
-        assert_eq!(config.translate_target_lang(), "フランス語");
+        assert_eq!(
+            config.translate_target_lang(&config.translate_lang_selected),
+            "フランス語"
+        );
 
         // 選択が候補に無ければ先頭にフォールバック
         config.translate_lang_selected = "JA".to_string();
-        assert_eq!(config.translate_target_lang(), "中国語");
+        assert_eq!(
+            config.translate_target_lang(&config.translate_lang_selected),
+            "中国語"
+        );
     }
 
     #[test]
@@ -743,7 +986,10 @@ mod tests {
         assert_eq!(config.mode, Mode::Translate);
         // 旧 CN は ZH に引き継ぐ
         assert_eq!(config.translate_lang_selected, "ZH");
-        assert_eq!(config.translate_target_lang(), "中国語");
+        assert_eq!(
+            config.translate_target_lang(&config.translate_lang_selected),
+            "中国語"
+        );
 
         // 自由記述 (CUSTOM) だった場合はその文言を引き継ぐ
         let json = r#"{"translate_lang_preset": "CUSTOM", "translate_lang_custom": "フランス語"}"#;
@@ -971,5 +1217,204 @@ mod tests {
             QuestionReasoningEffort::from_index(9),
             QuestionReasoningEffort::Medium
         );
+    }
+
+    /// PC(入力+校正) と VR(VRChat+質問) の 2 つを持つ設定
+    fn two_presets() -> (Config, u32, u32) {
+        let mut config = Config::migrate_and_parse("{}").unwrap();
+        let pc = config.active_preset_id;
+        config.edit_preset(pc, "PC", "F9");
+        config.enable_auto_input_exclusive();
+        config.proofread_enabled = true;
+        let vr = config.add_preset("VR", "");
+        config.enable_vrchat_exclusive();
+        config.proofread_enabled = false;
+        config.mode = Mode::Question;
+        config.question_reasoning_effort = QuestionReasoningEffort::High;
+        (config, pc, vr)
+    }
+
+    #[test]
+    fn test_old_config_becomes_one_preset_with_same_behavior() {
+        let json = r#"{"shortcut_key":"Ctrl+F8","vrchat_enabled":true,"clipboard_enabled":false,
+            "proofread_enabled":true,"mode":"translate","translate_lang_selected":"EN",
+            "question_reasoning_effort":"high","xai_api_key":"k"}"#;
+        let config = Config::migrate_and_parse(json).unwrap();
+        assert_eq!(config.presets.len(), 1);
+        let p = &config.presets[0];
+        assert_eq!(p.name, DEFAULT_PRESET_NAME);
+        assert_eq!(p.shortcut_key, "Ctrl+F8");
+        assert!(p.vrchat_enabled && !p.clipboard_enabled && p.proofread_enabled);
+        assert_eq!(p.mode, Mode::Translate);
+        assert_eq!(p.translate_lang_selected, "EN");
+        assert_eq!(p.question_reasoning_effort, QuestionReasoningEffort::High);
+        // 画面が見る値も、キーとボタンが呼ぶプリセットも今までと同じ
+        assert_eq!(config.active_preset(), *p);
+        assert_eq!(config.active_preset_id, p.id);
+        assert_eq!(config.steamvr_preset_id, p.id);
+        assert_eq!(config.xai_api_key, "k");
+    }
+
+    #[test]
+    fn test_old_shortcut_key_default_and_disabled() {
+        let config = Config::migrate_and_parse("{}").unwrap();
+        assert_eq!(config.presets[0].shortcut_key, "F9");
+        // 空欄(無効)にしていた人には F9 を復活させない
+        let config = Config::migrate_and_parse(r#"{"shortcut_key":""}"#).unwrap();
+        assert_eq!(config.presets[0].shortcut_key, "");
+        assert!(
+            !serde_json::to_value(&config)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("shortcut_key")
+        );
+    }
+
+    #[test]
+    fn test_select_preset_switches_settings_and_keeps_edits() {
+        let (mut config, pc, vr) = two_presets();
+        assert_eq!(config.active_preset_id, vr);
+        assert!(config.select_preset(pc));
+        assert!(config.auto_input_enabled && !config.vrchat_enabled);
+        assert!(config.proofread_enabled);
+        assert_eq!(config.mode, Mode::Echo);
+        // 選択中のプリセットへの変更は、そのプリセットにだけ残る
+        config.mode = Mode::Translate;
+        assert!(config.select_preset(vr));
+        assert!(config.vrchat_enabled && !config.auto_input_enabled);
+        assert_eq!(config.mode, Mode::Question);
+        assert_eq!(
+            config.question_reasoning_effort,
+            QuestionReasoningEffort::High
+        );
+        assert!(config.select_preset(pc));
+        assert_eq!(config.mode, Mode::Translate);
+    }
+
+    #[test]
+    fn test_select_unknown_preset_does_nothing() {
+        let (mut config, _, vr) = two_presets();
+        assert!(!config.select_preset(999));
+        assert_eq!(config.active_preset_id, vr);
+        assert_eq!(config.mode, Mode::Question);
+    }
+
+    #[test]
+    fn test_presets_survive_save_and_load() {
+        let (mut config, pc, vr) = two_presets();
+        config.steamvr_preset_id = vr;
+        config.select_preset(pc);
+        config.clipboard_enabled = false;
+        config.store_active();
+        let json = serde_json::to_string(&config).unwrap();
+        let restored = Config::migrate_and_parse(&json).unwrap();
+        assert_eq!(restored.presets, config.presets);
+        assert_eq!(restored.active_preset_id, pc);
+        assert_eq!(restored.steamvr_preset_id, vr);
+        assert!(!restored.clipboard_enabled);
+        assert!(restored.preset(vr).unwrap().clipboard_enabled);
+    }
+
+    #[test]
+    fn test_add_preset_copies_current_settings_without_touching_the_original() {
+        let (mut config, pc, vr) = two_presets();
+        let id = config.add_preset("翻訳", "F10");
+        assert!(id != pc && id != vr);
+        assert_eq!(config.active_preset_id, id);
+        config.mode = Mode::Translate;
+        config.store_active();
+        assert_eq!(config.preset(vr).unwrap().mode, Mode::Question);
+        assert_eq!(config.preset(id).unwrap().mode, Mode::Translate);
+        assert_eq!(config.preset(id).unwrap().shortcut_key, "F10");
+        assert!(config.preset(id).unwrap().vrchat_enabled);
+    }
+
+    #[test]
+    fn test_edit_preset_keeps_its_settings() {
+        let (mut config, pc, vr) = two_presets();
+        config.edit_preset(vr, "🎧 VR", "F10");
+        config.edit_preset(pc, "仕事", "");
+        config.store_active();
+        assert_eq!(config.preset(vr).unwrap().name, "🎧 VR");
+        assert_eq!(config.preset(vr).unwrap().shortcut_key, "F10");
+        assert_eq!(config.preset(vr).unwrap().mode, Mode::Question);
+        assert_eq!(config.preset(pc).unwrap().name, "仕事");
+        assert!(config.preset(pc).unwrap().proofread_enabled);
+    }
+
+    #[test]
+    fn test_delete_preset_moves_selection_and_steamvr() {
+        let (mut config, pc, vr) = two_presets();
+        config.steamvr_preset_id = vr;
+        assert!(config.delete_preset(vr));
+        assert_eq!(config.active_preset_id, pc);
+        assert_eq!(config.steamvr_preset_id, pc);
+        // 残ったプリセットの中身が読み込まれている
+        assert!(config.auto_input_enabled && config.proofread_enabled);
+        assert_eq!(config.mode, Mode::Echo);
+        // 最後の 1 つは消せない
+        assert!(!config.delete_preset(pc));
+        assert_eq!(config.presets.len(), 1);
+    }
+
+    #[test]
+    fn test_delete_other_preset_keeps_unsaved_edits() {
+        let (mut config, pc, vr) = two_presets();
+        config.clipboard_enabled = false;
+        assert!(config.delete_preset(pc));
+        assert_eq!(config.active_preset_id, vr);
+        assert!(!config.clipboard_enabled);
+        assert_eq!(config.mode, Mode::Question);
+    }
+
+    #[test]
+    fn test_broken_presets_are_repaired() {
+        let json = r#"{"mode":"translate","active_preset_id":77,"steamvr_preset_id":88,
+            "presets":[{"id":2,"name":"A","mode":"question"},{"id":2,"name":" "},{"name":"C"}]}"#;
+        let config = Config::migrate_and_parse(json).unwrap();
+        let mut ids: Vec<u32> = config.presets.iter().map(|p| p.id).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 3);
+        assert!(!ids.contains(&0));
+        assert_eq!(config.presets[1].name, "プリセット 2");
+        assert_eq!(config.active_preset_id, config.presets[0].id);
+        assert_eq!(config.steamvr_preset_id, config.presets[0].id);
+        // 選択中のプリセットの中身が優先
+        assert_eq!(config.mode, Mode::Question);
+
+        // 空の一覧でも今の設定から 1 つ作る
+        let config = Config::migrate_and_parse(r#"{"mode":"translate","presets":[]}"#).unwrap();
+        assert_eq!(config.presets.len(), 1);
+        assert_eq!(config.mode, Mode::Translate);
+    }
+
+    #[test]
+    fn test_switching_presets_during_a_recording_keeps_its_destination() {
+        let (mut config, pc, vr) = two_presets();
+        // VR で録音を始めたあと、中身を変えてから PC に切り替える
+        let recording = config.active_preset_id;
+        config.proofread_enabled = true;
+        assert!(config.preset_now(recording).proofread_enabled);
+        config.select_preset(pc);
+        let p = config.preset_now(recording);
+        assert_eq!(p.id, vr);
+        assert!(p.vrchat_enabled && !p.auto_input_enabled);
+        assert!(p.proofread_enabled);
+        assert_eq!(p.mode, Mode::Question);
+        // 録音中に消されたら選択中のものを使う
+        config.delete_preset(vr);
+        assert_eq!(config.preset_now(recording).id, pc);
+    }
+
+    #[test]
+    fn test_preset_needs_llm() {
+        let (mut config, pc, _) = two_presets();
+        assert!(config.active_preset().needs_llm());
+        config.select_preset(pc);
+        assert!(config.active_preset().needs_llm());
+        config.proofread_enabled = false;
+        assert!(!config.active_preset().needs_llm());
     }
 }

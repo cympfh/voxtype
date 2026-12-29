@@ -2,7 +2,7 @@
 //! 本物の描画経路(WGL + egui_glow)で BMP に書き出す。見た目の確認・README 用。
 //! サンプルの文字列は合成データ。
 
-use super::bridge::{AvatarButtonView, OverlaySnapshot};
+use super::bridge::{AvatarButtonView, OverlaySnapshot, PresetView};
 use super::overlay_ui::PIXELS_PER_POINT;
 use super::render::GlOverlayRenderer;
 use super::session::{OVERLAY_HEIGHT, OVERLAY_WIDTH};
@@ -10,6 +10,15 @@ use super::toast_ui::{self, ToastKind};
 
 fn samples() -> Vec<(&'static str, OverlaySnapshot)> {
     let base = OverlaySnapshot {
+        presets: ["PC", "VR", "翻訳"]
+            .iter()
+            .zip(1..)
+            .map(|(name, id)| PresetView {
+                id,
+                name: name.to_string(),
+            })
+            .collect(),
+        active_preset_id: 3,
         clipboard_enabled: true,
         auto_input_enabled: false,
         auto_input_send_enter: true,
@@ -30,6 +39,7 @@ fn samples() -> Vec<(&'static str, OverlaySnapshot)> {
         question_reasoning_effort: crate::config::QuestionReasoningEffort::Medium,
     };
     let recording = OverlaySnapshot {
+        active_preset_id: 2,
         is_recording: true,
         mode: crate::config::Mode::Question,
         last_transcription: "おすすめのワールドある？".to_string(),
