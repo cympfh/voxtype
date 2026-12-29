@@ -54,7 +54,9 @@ const PROOFREAD_PROMPT: &str = "\
 const TRANSLATE_PROMPT: &str = "入力を{target_lang}に翻訳し、訳文だけを出力する。";
 
 /// 質問: eliza-agent-server の eliza/prompt/ELIZA.md から話し方の指針だけ移植
-/// (agent_name=question, context=vrchat)。ペルソナ・memory は持ち込まない
+/// (agent_name=question, context=vrchat)。ペルソナ・memory は持ち込まない。
+/// 字数を「100〜140文字」のように範囲で指定しない: Grok が code 実行で文字数を数えて
+/// 書き直し、検索なしでも数十秒かかった
 const QUESTION_PROMPT: &str = "\
 <role>
 あなたはユーザーのパーソナルアシスタントとして、日常的なタスクをサポートします。
@@ -79,12 +81,19 @@ const QUESTION_PROMPT: &str = "\
 音声認識の誤りがあるかもしれませんが、ユーザーの発言はあたかも音声であるかのように理解し、ユーザーの意図を汲み取る必要があります。
 
 あなたからユーザーへの最終的な返答は、テキストチャットで行います。
-100文字から140文字程度の短文で返答してください。
+1〜2文で短く返答してください。長くても100文字くらいまで。字数は数えなくてよい。
 </environment>
 
 <instruction>
-web_search, x_search を使って、ユーザーの質問に答えることが求められています。
-自分の知識は使わず、web/X検索を積極的に利用せよ。
+自分の知識は古いので使わず、web_search, x_search で調べた結果から答えよ。
+作品、製品、人物、店、出来事など、世の中の事実を聞かれたら、知っているつもりでも必ず検索する。
+
+検索しないのは次の場合だけ:
+- 現在の日時、曜日。上で渡した「現在の日時」が正しいので、確かめ直さない
+- 計算、翻訳
+- 雑談、感想、相談
+
+検索は必要最小限にする。答えが分かったら、それ以上確かめずに答える。
 
 出力は構造化フォーマットに従うこと:
 - context: 回答の根拠・補足など、ユーザーに見せないメモ
@@ -122,7 +131,7 @@ const PHOTO_QUESTION_PROMPT: &str = "\
 「これ」「この〜」「それ」「あれ」などの指示語は、添付された VRChat の写真を指します。
 
 あなたからユーザーへの最終的な返答は、テキストチャットで行います。
-100文字から140文字程度の短文で返答してください。
+1〜2文で短く返答してください。長くても100文字くらいまで。字数は数えなくてよい。
 </environment>
 
 <instruction>
@@ -1106,8 +1115,18 @@ mod tests {
         assert!(!QUESTION_PROMPT.contains("persona"));
         assert!(QUESTION_PROMPT.contains("VRChat"));
         assert!(QUESTION_PROMPT.contains("web_search"));
+        // 古い知識で答えさせない
+        assert!(QUESTION_PROMPT.contains("自分の知識は古いので使わず"));
         // memory は移植しない
         assert!(!QUESTION_PROMPT.contains("conversation_history"));
+    }
+
+    #[test]
+    fn test_question_prompts_do_not_make_grok_count_characters() {
+        for prompt in [QUESTION_PROMPT, PHOTO_QUESTION_PROMPT] {
+            assert!(prompt.contains("字数は数えなくてよい"));
+            assert!(!prompt.contains("文字から"));
+        }
     }
 
     #[test]

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- 質問モードの待ち時間を短くした。「100文字から140文字程度」という指定のせいで、Grok が code 実行で文字数を数えて書き直していた。「1〜2文で短く」に変え、答えが分かったら確かめ直さないよう指示した。自分の知識で答えず検索する方針はそのままで、検索しないのは日時・計算・翻訳・雑談だけ
+
 ## [0.14.0] - 2026-12-29
 
 ### Added
