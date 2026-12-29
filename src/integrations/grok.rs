@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use crate::config::{QuestionReasoningEffort, TranslateModel};
 use crate::integrations::grok_stream::{
     SseBuffer, StreamAssembler, answer_preview, format_elapsed_secs, format_sse_log_line,
-    format_usage,
+    format_usage, is_fragment_event,
 };
 
 const XAI_CHAT_URL: &str = "https://api.x.ai/v1/chat/completions";
@@ -783,6 +783,7 @@ fn log_sse_data(started: Instant, data: &str) {
         return;
     }
     match serde_json::from_str::<serde_json::Value>(data) {
+        Ok(event) if is_fragment_event(&event) => {}
         Ok(event) => crate::log!(
             "{}",
             format_sse_log_line(started.elapsed().as_secs_f64(), &event)
